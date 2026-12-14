@@ -28,6 +28,7 @@
   		}
   },
   "tracing": {
+	"flat_prominence": 50,
 	"n_points_for_fit": 10,
 	"smooth": true,
 	"smooth_sigma": 1.0,
@@ -41,14 +42,36 @@
         }
   },
   "calibration": {
+    "interactive_peak_detection": {
+      "prominence_sigma": 5.0,
+      "width_range": [1.0, 7.5],
+      "distance_pixels": 10
+    },
     "peak_detection": {
-      "prominence_sigma": 12.0,
-      "width_range": [1.1, 4.5],
+      "prominence_sigma": 5.0,
+      "width_range": [1.0, 7.5],
       "distance_pixels": 10
     },
     "matching": {
-      "wavelength_tolerance": 0.48,
-      "max_shift_pixels": 4.0
+      "wavelength_tolerance": 0.25,
+      "max_shift_pixels": 3.0
+    },
+    "barycentric_correction": {
+      "enabled": true
+    },
+    "magnetic_field": {
+      "enabled": true,
+      "interactive": false,
+      "g_eff": 1.23,
+      "savgol_window": 11,
+      "savgol_order": 3,
+      "norm_order": 5,
+      "norm_iter": 5,
+      "norm_low_rej": 2.0,
+      "norm_high_rej": 3.0,
+      "wlb": 4400.0,
+      "wlr": 4940.0,
+      "save_plots": true
     },
     "quality_thresholds": {
       "rms_excellent": 0.05,

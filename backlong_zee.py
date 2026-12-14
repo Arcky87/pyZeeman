@@ -19,7 +19,7 @@ def subtract_scattered_light(dir_name, list_name, out_list_name, border_width=90
             background_image - матрица рассеянного света
     """
     
-    f_out=open(dir_name.joinpath(out_list_name), 'a')
+    f_out = open(dir_name.joinpath(out_list_name), 'w')
     with open(dir_name.joinpath(list_name), 'r') as f:
         for line in f:
             name = line.strip()

@@ -15,6 +15,7 @@ def lister(data_dir, raw_dir, temp_dir):
             file_list.append(data_dir.joinpath(dir_content[ii]))
     file_list.sort()
     counter = len(file_list)
+    print(f'counter {counter}')
     if len(file_list) > 0:
         bf = open(temp_dir.joinpath('bias_list.txt'), 'w')
         df = open(temp_dir.joinpath('dark_list.txt'), 'w')
@@ -24,7 +25,9 @@ def lister(data_dir, raw_dir, temp_dir):
         #create lists
         for ii in range (0,len(file_list)):
             try:
-                shutil.copy2(file_list[ii], raw_dir)
+                dest_raw = raw_dir.joinpath(file_list[ii].name)
+                if not dest_raw.exists():
+                    shutil.copy2(file_list[ii], raw_dir)
                 hdulist = pyfits.open(file_list[ii], mode='update')
                 prihdr = hdulist[0].header
                 if 'IMAGETYP' not in prihdr:
@@ -84,6 +87,7 @@ def lister(data_dir, raw_dir, temp_dir):
         ff.close()
         tf.close()
         of.close()
+        print(f"Counter fin: {counter}")
         if not darks:
             os.remove(temp_dir.joinpath('dark_list.txt'))
         if counter==0:

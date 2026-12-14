@@ -142,6 +142,7 @@ def get_object_coordinates(object_name: str, retry_on_fail: bool = True) -> tupl
     
     try:
         # Запрос к SIMBAD
+        Simbad.server = "simbad.harvard.edu"
         result_table = Simbad.query_object(object_name)
         
         if result_table is None or len(result_table) == 0:

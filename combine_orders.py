@@ -9,10 +9,6 @@ import numpy as np
 import argparse
 from pathlib import Path
 from astropy.io import fits
-from specutils import Spectrum1D
-from specutils.manipulation import FluxConservingResampler
-from astropy.nddata import StdDevUncertainty
-from astropy import units as u
 import spectres
 import logging
 
@@ -20,211 +16,176 @@ import logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
-def sum_spectra_irregular(spectrum_paths, min_step_limit=0.01, method='weighted'):
-    """
-    Суммирует спектры на их родных неравномерных сетках.
-    
-    Parameters:
-    -----------
-    spectrum_paths : list of Path
-        Список путей к FITS файлам спектров
-    method : str
-        'weighted' - взвешенное по ошибкам, 'simple' - простое усреднение
-    
-    Returns:
-    --------
-    dict : {'wavelengths': [], 'flux': [], 'error': [], 'header': {}}
-    """
-    
-    spectra = []
-    
-    for path in spectrum_paths:
-        with fits.open(path) as hdul:
-            # Читаем из таблицы WAVELENGTH
-            table_data = hdul['WAVELENGTH'].data
-            spectra.append({
-                'wavelengths': table_data['WAVELENGTH'],
-                'flux': table_data['FLUX'],
-                'error': table_data['ERROR'],
-                'header': hdul[0].header
-            })
-    # Создаем адаптивную равномерную сетку
-    combined_wl = create_uniform_grid(spectra, min_step_limit)
-    logger.info(f"Адаптивная сетка: {len(combined_wl)} точек")
-    logger.info(f"Шаг сетки: {np.mean(np.diff(combined_wl)):.4f} Å")
-    logger.info(f"Диапазон: {combined_wl[0]:.1f} - {combined_wl[-1]:.1f} Å")
 
-    if method == 'weighted':
-        return weighted_sum_irregular(spectra, combined_wl)
-    else:
-        return simple_sum_irregular(spectra, combined_wl)
-    
-def create_uniform_grid(spectra, min_step_limit=0.01):
+def load_slice_spectrum(path):
     """
-    Создает адаптивную равномерную сетку на основе самого мелкого шага в данных.
+    Загружает срез из FITS файла.
     """
-    # Объединяем все длины волн для определения общего диапазона
-    all_wavelengths = np.concatenate([spec['wavelengths'] for spec in spectra])
-    global_min = np.min(all_wavelengths)
-    global_max = np.max(all_wavelengths)
-    
-    # Находим самый мелкий шаг среди всех спектров
-    min_steps = []
-    for spec in spectra:
-        diffs = np.diff(spec['wavelengths'])
-        if len(diffs) > 0:
-            min_steps.append(np.min(diffs))
-    
-    if not min_steps:
-        # fallback: используем разумный шаг по умолчанию
-        finest_step = 0.01
-    else:
-        finest_step = np.min(min_steps)
-    
-    # Защита от чрезмерного оверсэмплинга
-    finest_step = max(finest_step, min_step_limit)
-    
-    logger.info(f"Самый мелкий шаг в данных: {np.min(min_steps):.4f} Å")
-    logger.info(f"Используемый шаг сетки: {finest_step:.4f} Å")
-    
-    # Создаем равномерную сетку
-    combined_wl = np.arange(global_min, global_max + finest_step, finest_step)
-    
-    return combined_wl
+    with fits.open(path) as hdul:
+        table_data = hdul['WAVELENGTH'].data
+        return {
+            'wavelengths': np.ascontiguousarray(table_data['WAVELENGTH'], dtype=np.float64),
+            'flux': np.ascontiguousarray(table_data['FLUX'], dtype=np.float64),
+            'error': np.ascontiguousarray(table_data['ERROR'], dtype=np.float64),
+            'header': hdul[0].header.copy()
+        }
 
-def weighted_sum_irregular(spectra,combined_wl):
-    """
-    Взвешенное суммирование на неравномерной сетке.
-    """
 
-    # Инициализируем массивы для взвешенного суммирования
-    weighted_flux = np.zeros_like(combined_wl)
-    total_weight = np.zeros_like(combined_wl)
+def compute_strict_common_grid(all_spectra, min_step_limit=0.0001):
+    """
+    Вычисляет строго единую равномерную линейную сетку длин волн
+    как строгое пересечение (strict intersection) всех срезов.
+    """
+    mins = [spec['wavelengths'][0] for spec in all_spectra]
+    maxs = [spec['wavelengths'][-1] for spec in all_spectra]
+    
+    common_min = max(mins)
+    common_max = min(maxs)
+    
+    if common_min >= common_max:
+        raise ValueError(
+            f"Невозможно построить сетку пересечения: common_min ({common_min:.2f} Å) >= "
+            f"common_max ({common_max:.2f} Å)"
+        )
+    
+    # Шаг сетки: берем минимальный медианный шаг по всем срезам (сохранение нативного разрешения)
+    slice_steps = [np.median(np.diff(spec['wavelengths'])) for spec in all_spectra]
+    grid_step = max(float(np.min(slice_steps)), min_step_limit)
+    
+    # Чтобы bin-edges в spectres гарантированно попадали внутрь диапазонов всех срезов
+    # и не возникали граничные NaN из-за округления полушага bin-edge,
+    # добавляем защитный отступ в 0.5 шага сетки с обоих концов.
+    margin = grid_step * 0.5
+    start_wl = common_min + margin
+    end_wl = common_max - margin
+    
+    # Количество узлов сетки
+    n_pts = int(np.floor((end_wl - start_wl) / grid_step)) + 1
+    common_grid = start_wl + np.arange(n_pts, dtype=np.float64) * grid_step
+    
+    logger.info(f"Общая сетка пересечения: {len(common_grid)} точек")
+    logger.info(f"Диапазон: {common_grid[0]:.4f} - {common_grid[-1]:.4f} Å (строго внутри всех срезов)")
+    logger.info(f"Шаг сетки CDELT1: {grid_step:.6f} Å")
+    
+    return common_grid
+
+
+def sum_group_to_grid(spectra, target_grid, method='simple'):
+    """
+    Ресэмплирует группу срезов на целевую равномерную сетку и суммирует потоки.
+    Если срезы уже линеаризованы на эту же сетку (новый режим apply_calibration_linearized),
+    повторная передискретизация пропускается для предотвращения размытия линий.
+    """
+    resampled_fluxes = []
+    resampled_errors = []
     
     for i, spec in enumerate(spectra):
-        # Пересэмплируем каждый спектр на адаптивную сетку с spectres
-        resampled_flux, resampled_error = spectres.spectres(
-            new_wavs =  combined_wl,
-            spec_wavs = spec['wavelengths'],
-            spec_fluxes = spec['flux'],
-            spec_errs = spec['error'],
-            fill=spec['flux'][1],
-            verbose=True
-        )
-        
-        # Вес = 1/σ² (избегаем деления на 0)
-        weights = 1.0 / np.maximum(resampled_error**2, 1e-10)
-        
-        weighted_flux += resampled_flux * weights
-        total_weight += weights
+        # Если сетка среза уже совпадает с целевой, берем напрямую без потерь на повторную интерполяцию
+        if len(spec['wavelengths']) == len(target_grid) and np.allclose(spec['wavelengths'], target_grid, atol=1e-5):
+            res_flux = np.array(spec['flux'], dtype=np.float64, copy=True)
+            res_err = np.array(spec['error'], dtype=np.float64, copy=True)
+        else:
+            res_flux, res_err = spectres.spectres(
+                new_wavs=target_grid,
+                spec_wavs=spec['wavelengths'],
+                spec_fluxes=spec['flux'],
+                spec_errs=spec['error'],
+                fill=np.nan,
+                verbose=False
+            )
+        resampled_fluxes.append(res_flux)
+        resampled_errors.append(res_err)
     
-    # Взвешенное среднее
-    result_flux = weighted_flux / total_weight
-    result_error = 1.0 / np.sqrt(total_weight)
+    resampled_fluxes = np.array(resampled_fluxes)
+    resampled_errors = np.array(resampled_errors)
+    
+    if method == 'weighted':
+        weights = 1.0 / np.maximum(resampled_errors**2, 1e-10)
+        total_weight = np.sum(weights, axis=0)
+        result_flux = np.sum(resampled_fluxes * weights, axis=0) / total_weight
+        result_error = 1.0 / np.sqrt(np.maximum(total_weight, 1e-10))
+    else:
+        # Простое суммирование потоков всех срезов луча
+        result_flux = np.sum(resampled_fluxes, axis=0)
+        # Ошибка суммы независимых измерений: sqrt(sum(σ_i^2))
+        result_error = np.sqrt(np.sum(resampled_errors**2, axis=0))
+    
+    # Гарантия отсутствия краевых NaN в финальном векторе
+    nan_mask = ~np.isfinite(result_flux)
+    if np.any(nan_mask):
+        valid = np.flatnonzero(~nan_mask)
+        if len(valid) > 0:
+            result_flux[nan_mask] = np.interp(np.flatnonzero(nan_mask), valid, result_flux[valid])
+    nan_err_mask = ~np.isfinite(result_error)
+    if np.any(nan_err_mask):
+        valid_err = np.flatnonzero(~nan_err_mask)
+        if len(valid_err) > 0:
+            result_error[nan_err_mask] = np.interp(np.flatnonzero(nan_err_mask), valid_err, result_error[valid_err])
 
     return {
-        'wavelengths': combined_wl,
+        'wavelengths': target_grid,
         'flux': result_flux,
         'error': result_error,
-        'header': spectra[0]['header']  # берем заголовок первого спектра
-    }
-
-def simple_sum_irregular(spectra,combined_wl):
-    """
-    Простое суммирование на неравномерной сетке.
-    """  
-    all_interpolated = []
-    for i, spec in enumerate(spectra):
-        resampled_flux, resampled_error =spectres.spectres(
-            new_wavs=combined_wl,
-            spec_wavs=spec['wavelengths'],
-            spec_fluxes=spec['flux'],
-            spec_errs=spec['error'],
-            fill=spec['flux'][1],
-            verbose=True
-         )
-        all_interpolated.append(resampled_flux)   
-
-    all_interpolated = np.array(all_interpolated)
-    
-    return {
-        'wavelengths': combined_wl,
-        'flux': np.sum(all_interpolated, axis=0),
-        'error': np.std(all_interpolated, axis=0),
         'header': spectra[0]['header']
     }
 
-def resample_combined_spectrum(combined_spectrum, wavelength_step=0.1):
+
+def sum_spectra_irregular(spectrum_paths, min_step_limit=0.0001, method='simple', common_grid=None):
     """
-    Пересэмплирует уже суммированный спектр на равномерную сетку.
+    Суммирует спектры. Если common_grid передан, использует его.
+    Если нет, вычисляет сетку строгого пересечения переданных спектров.
     """
-    # Создаем Spectrum1D из суммированных данных
-    spectrum_obj = Spectrum1D(
-        flux=combined_spectrum['flux'] * u.adu,
-        spectral_axis=combined_spectrum['wavelengths'] * u.AA,
-        uncertainty=StdDevUncertainty(combined_spectrum['error'] * u.adu)
-    )
-    
-    # Создаем целевую равномерную сетку
-    wl_min = np.min(combined_spectrum['wavelengths'])
-    wl_max = np.max(combined_spectrum['wavelengths'])
-    uniform_wl = np.linspace(wl_min, wl_max, 
-                            int((wl_max - wl_min) / wavelength_step) + 1) * u.AA
-    
-    # Пересэмплирование
-    resampler = FluxConservingResampler()
-    final_spectrum = resampler(spectrum_obj, uniform_wl)
-    
-    return final_spectrum
+    spectra = [load_slice_spectrum(p) for p in spectrum_paths]
+    if common_grid is None:
+        common_grid = compute_strict_common_grid(spectra, min_step_limit)
+    return sum_group_to_grid(spectra, common_grid, method=method)
+
+
+def create_uniform_grid(spectra, min_step_limit=0.0001):
+    return compute_strict_common_grid(spectra, min_step_limit)
+
+
+def weighted_sum_irregular(spectra, combined_wl):
+    return sum_group_to_grid(spectra, combined_wl, method='weighted')
+
+
+def simple_sum_irregular(spectra, combined_wl):
+    return sum_group_to_grid(spectra, combined_wl, method='simple')
 
 def create_polarimetry_vectors(
     calibrated_dir: Path,
     output_base: Path,
     upper_orders=[1, 2, 3, 4, 5, 6, 7],
-    lower_orders=[8, 9, 10, 11, 12, 13, 14]
+    lower_orders=[8, 9, 10, 11, 12, 13, 14],
+    method='simple'
 ):
     """
-    Создаёт два вектора на линейной сетке λ для поляриметрии
+    Создаёт два вектора на ЕДИНОЙ строго общей линейной сетке λ для поляриметрии.
     
     Алгоритм:
-    1. Загружает все 14 срезов из FITS (нативная сетка)
-    2. Определяет общую линейную сетку λ для каждой группы
-    3. Интерполирует каждый срез (flux-conserving)
-    4. Суммирует 7 верхних → вектор 1
-    5. Суммирует 7 нижних → вектор 2
-    6. Сохраняет с WCS: CRVAL1, CDELT1, CRPIX1
-    
-    Parameters:
-    -----------
-    calibrated_dir : Path
-        Директория с откалиброванными срезами (order_01.fits ... order_14.fits)
-    output_base : str
-        Базовое имя выходных файлов (будет добавлено _1.fits и _2.fits)
-    upper_orders : list
-        Номера верхних срезов (ортогональная поляризация 1)
-    lower_orders : list
-        Номера нижних срезов (ортогональная поляризация 2)
-    
-    Returns:
-    --------
-    dict : Результаты для обоих векторов
+    1. Загружает все доступные срезы (верхние и нижние).
+    2. Вычисляет единую линейную сетку λ как строгое пересечение ВСЕХ 14 срезов.
+    3. Ресэмплирует верхние срезы (1-7) на эту общую сетку и суммирует → вектор *_1.fits.
+    4. Ресэмплирует нижние срезы (8-14) на ЭТУ ЖЕ САМУЮ сетку и суммирует → вектор *_2.fits.
+    5. Записывает оба вектора в FITS с идентичными WCS (CRVAL1, CDELT1, CRPIX1=1.0, NAXIS1).
     """
-    print("="*80)
-    print("ОБЪЕДИНЕНИЕ СРЕЗОВ ")
-    print("="*80)
+    output_base = Path(output_base)
+    calibrated_dir = Path(calibrated_dir)
+    
+    print("=" * 80)
+    print("ОБЪЕДИНЕНИЕ СРЕЗОВ (ЕДИНАЯ ЛИНЕЙНАЯ СЕТКА ПЕРЕСЕЧЕНИЯ)")
+    print("=" * 80)
     
     # 1. Собрать пути к файлам для каждой группы
     upper_paths = []
     lower_paths = []
     
-   # Проверить доступность файлов и собрать пути
     for order_num in range(1, 15):
         fits_file = calibrated_dir / f"{output_base.stem}_order_{order_num:02d}.fits"
-        
         if not fits_file.exists():
-           logger.warning(f"⚠️  Пропуск среза {order_num}: файл не найден")
-           continue
-            
+            logger.warning(f"⚠️  Пропуск среза {order_num}: файл не найден ({fits_file.name})")
+            continue
+        
         if order_num in upper_orders:
             upper_paths.append(fits_file)
         elif order_num in lower_orders:
@@ -232,59 +193,68 @@ def create_polarimetry_vectors(
     
     logger.info(f"📦 Найдено файлов: верхняя группа - {len(upper_paths)}, нижняя группа - {len(lower_paths)}")
     
-    # Обработка обеих групп
-    results = {}
-
-    for group_name, order_list in [('upper', upper_paths), ('lower', lower_paths)]:
-        print(f"\n{'='*80}")
-        print(f"2. Обработка {group_name} группы (срезов: {len(order_list)})")
-        print("="*80)
-        try:
-            result_o = sum_spectra_irregular(
-                spectrum_paths=order_list,
-                min_step_limit=0.0001,
-                method='simple' # weighted doesn't work
-            )
-          #  import matplotlib.pyplot as plt
-
-            if group_name == 'upper':
-                upper_output = output_base.with_name(output_base.stem + '_1.fits')
-                save_polarimetry_vector(result_o, upper_output, upper_orders, 'upper')
-                results['upper'] = {
-                'output_file': upper_output,
-                'orders_used': upper_orders,
-                'wavelength_range': (result_o['wavelengths'][0], result_o['wavelengths'][-1]),
-                'step': np.mean(np.diff(result_o['wavelengths'])),
-                'total_points': len(result_o['wavelengths'])
-                }
-                logger.info(f"✅ Верхняя группа сохранена: {upper_output}")
-            else:
-                lower_output = output_base.with_name(output_base.stem + '_2.fits')
-                save_polarimetry_vector(result_o, lower_output, lower_orders, 'lower')
-                results['lower'] = {
-                'output_file': lower_output,
-                'orders_used': lower_orders,
-                'wavelength_range': (result_o['wavelengths'][0], result_o['wavelengths'][-1]),
-                'step': np.mean(np.diff(result_o['wavelengths'])),
-                'total_points': len(result_o['wavelengths'])
-                }
-                logger.info(f"✅ Нижняя группа сохранена: {lower_output}")
-        except Exception as e:
-            logger.error(f"❌ Ошибка обработки группы: {group_name} {e}")
-        
-        logger.info(f"\n{'='*60}")
-        logger.info("📊 ИТОГИ СОЗДАНИЯ ВЕКТОРОВ ПОЛЯРИМЕТРИИ")
-        logger.info('='*60)
+    if len(upper_paths) == 0 or len(lower_paths) == 0:
+        logger.error("❌ Недостаточно срезов для построения двух векторов поляриметрии")
+        return {}
     
-        for group_name, result in results.items():
-            logger.info(f"  {group_name.upper()}:")
-            logger.info(f"    Файл: {result['output_file'].name}")
-            logger.info(f"    Срезы: {result['orders_used']}")
-            logger.info(f"    Точек: {result['total_points']}")
-            logger.info(f"    Диапазон: {result['wavelength_range'][0]:.1f} - {result['wavelength_range'][1]:.1f} Å")
-            logger.info(f"    Шаг: {result['step']:.4f} Å")
-            logger.info("")
-
+    # 2. Загрузить спектры всех срезов для построения единой сетки
+    all_paths = upper_paths + lower_paths
+    all_spectra = [load_slice_spectrum(p) for p in all_paths]
+    
+    # 3. Вычислить единую сетку пересечения для ВСЕХ 14 срезов
+    common_grid = compute_strict_common_grid(all_spectra)
+    
+    upper_spectra = [s for p, s in zip(all_paths, all_spectra) if p in upper_paths]
+    lower_spectra = [s for p, s in zip(all_paths, all_spectra) if p in lower_paths]
+    
+    results = {}
+    
+    groups = [
+        ('upper', upper_spectra, upper_orders, '_1.fits'),
+        ('lower', lower_spectra, lower_orders, '_2.fits')
+    ]
+    
+    for group_name, spec_list, order_list, suffix in groups:
+        print(f"\n{'-' * 80}")
+        print(f"Обработка {group_name.upper()} группы ({len(spec_list)} срезов) на единой сетке...")
+        print(f"{'-' * 80}")
+        
+        try:
+            result_vec = sum_group_to_grid(spec_list, common_grid, method=method)
+            out_file = output_base.with_name(output_base.stem + suffix)
+            save_polarimetry_vector(result_vec, out_file, order_list, group_name)
+            
+            results[group_name] = {
+                'output_file': out_file,
+                'orders_used': order_list,
+                'wavelength_range': (result_vec['wavelengths'][0], result_vec['wavelengths'][-1]),
+                'step': float(common_grid[1] - common_grid[0]),
+                'total_points': len(result_vec['wavelengths'])
+            }
+            logger.info(f"✅ {group_name.capitalize()} группа сохранена: {out_file.name}")
+        except Exception as e:
+            logger.error(f"❌ Ошибка обработки группы {group_name}: {e}")
+            import traceback
+            traceback.print_exc()
+    
+    logger.info(f"\n{'=' * 60}")
+    logger.info("📊 ИТОГИ СОЗДАНИЯ ВЕКТОРОВ ПОЛЯРИМЕТРИИ")
+    logger.info('=' * 60)
+    for group_name, res in results.items():
+        logger.info(f"  {group_name.upper()}:")
+        logger.info(f"    Файл: {res['output_file'].name}")
+        logger.info(f"    Срезы: {res['orders_used']}")
+        logger.info(f"    Точек: {res['total_points']}")
+        logger.info(f"    Диапазон: {res['wavelength_range'][0]:.4f} - {res['wavelength_range'][1]:.4f} Å")
+        logger.info(f"    Шаг: {res['step']:.6f} Å")
+    
+    if len(results) == 2:
+        step_diff = abs(results['upper']['step'] - results['lower']['step'])
+        logger.info(f"\n🎯 Проверка идентичности сеток векторов:")
+        logger.info(f"    Разность начальных длин волн ΔCRVAL1: {abs(results['upper']['wavelength_range'][0] - results['lower']['wavelength_range'][0]):.2e} Å")
+        logger.info(f"    Разность шагов ΔCDELT1: {step_diff:.2e} Å")
+        logger.info(f"    Разность числа пикселей: {abs(results['upper']['total_points'] - results['lower']['total_points'])}")
+    
     return results
 
 def save_polarimetry_vector(spectrum_data, output_path, orders_used, group_name):

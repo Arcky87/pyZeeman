@@ -25,6 +25,7 @@ from thar_calibration import (
     find_and_plot_lines,
     interactive_wavelength_calibration,
     find_nearest_line,
+    find_unambiguous_atlas_line,
     find_peaks_for_order,
     plot_extracted_spectrum,
     fit_dispersion_poly,
@@ -118,229 +119,844 @@ def load_thar_atlas(atlas_file: Path = Path('thar.dat')) -> np.ndarray:
 # =============================================================================
 # КАЛИБРОВКА
 # =============================================================================
-def calibrate_first_thar_interactive(thar_file: Path,
-                                     trace_file: Path,
-                                     order_num: int,
-                                     atlas_file: Path,
-                                     gain: float = 2.0,
-                                     ron_e: float = 5.6) -> Optional[dict]:
+def augment_slice_with_atlas(
+    marks: list,
+    all_peaks: np.ndarray,
+    atlas_lines: np.ndarray,
+    poly_degree: int,
+    wavelength_tolerance: float = 0.25,
+    manual_tol_px: float = 1.0,
+    manual_weight: float = 20.0,
+) -> Optional[dict]:
     """
-    Интерактивная калибровка первого ThAr (reference)
-    
-    Parameters:
-    -----------
-    thar_file : Path
-        Путь к FITS файлу ThAr
-    trace_file : Path
-        Путь к JSON файлу с трассировкой
-    order_num : int
-        Номер порядка для калибровки
-    atlas_file : Path
-        Путь к атласу линий
-    gain, ron_e : float
-        Параметры детектора
-    
-    Returns:
-    --------
-    dict or None : Калибровочное решение
+    Достраивает ручные отметки среза атласными линиями для ВСЕХ найденных пиков.
+
+    1. Фит по ручным точкам → начальная модель.
+    2. Классификация: пики, уже покрытые ручными отметками, против кандидатов.
+    3. Для кандидатов: predict λ → однозначный поиск в атласе (find_unambiguous_atlas_line)
+       с допуском |Δ| ≤ wavelength_tolerance (по умолчанию 0.25 Å).
+    4. Финальный робастный взвешенный перефит (fit_dispersion_poly):
+       ручные узлы получают вес manual_weight (20.0) и не отсекаются,
+       атласные кандидаты получают вес 1.0 и проходят многопроходный sigma-clipping.
     """
-    logger.info("="*80)
-    logger.info(f"ИНТЕРАКТИВНАЯ КАЛИБРОВКА: {thar_file.name}, порядок {order_num}")
-    logger.info("="*80)
-    
-    # Загрузить ThAr изображение
-    logger.info(f"Загрузка {thar_file}...")
-    with fits.open(thar_file) as hdul:
-        thar_data = hdul[0].data
-    
-    # Загрузить трассировку
-    trace_data = load_trace_data(trace_file)
-    if trace_data is None:
+    if len(marks) < poly_degree + 1:
         return None
-    
-    # Извлечь спектр (с суммированием между границами)
-    x_coords, flux = extract_order_summed(thar_data, trace_data, order_num)
-  #  x_coords, flux = extract_order(thar_data, trace_data, order_num)
-    if x_coords is None:
-        return None
-    
-    # Загрузить атлас
-    atlas_lines = load_thar_atlas(atlas_file)
-    if len(atlas_lines) == 0:
-        return None
-    #TEST:
-    ax=None
-    fig=None
-    import matplotlib.pyplot as plt
-    plt.ion()
-    fig, ax = plot_extracted_spectrum(x_coords, flux, order_num, ax=ax)
-    
-    # Найти и отрисовать пики (используем оригинальную функцию)
-    logger.info("Поиск и отрисовка линий...")
-    found_peaks = find_and_plot_lines(
-        x_coords=x_coords,
-        flux=flux,
-        ax=ax,
-        prominence_sigma=15.0,
-        width_range=(1.8, 3.5),
-        distance_pixels=10
-    )
-    logger.info(f"Найдено {len(found_peaks)} пиков")
-    # Запустить интерактивную калибровку (используем готовую функцию из thar_calibration.py)
-    result = interactive_wavelength_calibration(
-        found_peaks=found_peaks,
-        atlas_lines=atlas_lines,
-        ax_spectrum=ax,  # Передаём axes для отрисовки
-        x_coords_orig=x_coords,
-        order_num=order_num,
-        initial_calib_points=None
-    )
-    
-    if result and 'model' in result:
-        solution = {
-            'thar_file': str(thar_file.name),
-            'order_num': order_num,
-            'model': result['model'],
-            'model_degree': result['model_degree'],
-            'calib_points': result['calib_points'],
-            'found_peaks': result['all_peaks_px'],
-            'rms': result.get('rms', 0.0),
-            'n_points': len(result['calib_points'])
-        }
-        
-        logger.info(f"\n✓ Калибровка завершена:")
-        logger.info(f"  Степень полинома: {solution['model_degree']}")
-        logger.info(f"  Опорных точек: {solution['n_points']}")
-        logger.info(f"  RMS: {solution['rms']:.4f} Å")
-        
-        return solution
+
+    manual_px = np.array([p for p, _ in marks], dtype=float)
+    manual_wl = np.array([w for _, w in marks], dtype=float)
+    srt = np.argsort(manual_px)
+    manual_px, manual_wl = manual_px[srt], manual_wl[srt]
+
+    # Начальная модель только по ручным точкам
+    initial_model = fit_dispersion_poly(
+        manual_px.tolist(), manual_wl.tolist(), poly_degree)
+    rms_initial = float(np.sqrt(np.mean((manual_wl - initial_model(manual_px)) ** 2)))
+
+    all_peaks = np.asarray(all_peaks, dtype=float)
+    already = np.zeros(len(all_peaks), dtype=bool)
+    for p in manual_px:
+        already |= (np.abs(all_peaks - p) <= manual_tol_px)
+    candidates = all_peaks[~already]
+
+    # Ищем линии в атласе
+    aug_px, aug_wl = [], []
+    if len(candidates) > 0:
+        predicted = initial_model(candidates)
+        for px, lam_pred in zip(candidates, predicted):
+            la = find_unambiguous_atlas_line(
+                float(lam_pred), atlas_lines, max_dist=wavelength_tolerance, min_separation=0.10)
+            if la is None:
+                continue
+            aug_px.append(float(px))
+            aug_wl.append(float(la))
+
+    if aug_px:
+        all_px = np.concatenate([manual_px, np.array(aug_px, dtype=float)])
+        all_wl = np.concatenate([manual_wl, np.array(aug_wl, dtype=float)])
+        weights = np.concatenate([
+            np.full(len(manual_px), manual_weight, dtype=float),
+            np.ones(len(aug_px), dtype=float),
+        ])
     else:
-        logger.warning("Калибровка не завершена")
-        return None
+        all_px, all_wl = manual_px.copy(), manual_wl.copy()
+        weights = np.full(len(manual_px), manual_weight, dtype=float)
+
+    srt = np.argsort(all_px)
+    all_px, all_wl, weights = all_px[srt], all_wl[srt], weights[srt]
+
+    # Робастный фит с весами и сохранением маски прошедших фильтрацию точек
+    final_model, kept_mask = fit_dispersion_poly(
+        all_px.tolist(),
+        all_wl.tolist(),
+        poly_degree,
+        weights=weights,
+        niter=5,
+        sigclip=2.5,
+        max_residual=max(wavelength_tolerance, 0.20),
+        return_mask=True,
+    )
+
+    clean_px = all_px[kept_mask]
+    clean_wl = all_wl[kept_mask]
+
+    rms_all = float(np.sqrt(np.mean((clean_wl - final_model(clean_px)) ** 2)))
+    rms_manual = float(np.sqrt(np.mean((manual_wl - final_model(manual_px)) ** 2)))
+
+    n_aug_kept = int(np.sum(kept_mask & (weights < manual_weight)))
+
+    return {
+        'calib_points': {str(float(p)): float(w) for p, w in zip(clean_px, clean_wl)},
+        'model': final_model,
+        'rms': rms_all,
+        'rms_manual': rms_manual,
+        'rms_initial': rms_initial,
+        'n_manual': len(marks),
+        'n_augmented': n_aug_kept,
+        'n_total': len(clean_px),
+    }
 
 
-def calibrate_thar_auto(thar_file: Path,
-                       trace_file: Path,
-                       order_num: int,
-                       reference_solution: dict,
-                       atlas_file: Path,
-                       max_shift_pixels: float = 3.0,
-                       wavelength_tolerance: float = 0.5,
-                       gain: float = 2.0,
-                       ron_e: float = 5.6) -> Optional[dict]:
+def visualize_solutions_lambda_delta(
+    solution: dict,
+    output_file: Path,
+    block: bool = True,
+) -> bool:
     """
-    Автоматическая калибровка ThAr на основе reference решения
-    
-    Parameters:
-    -----------
-    thar_file : Path
-        Путь к ThAr файлу
-    trace_file : Path
-        Путь к трассировке
-    order_num : int
-        Номер порядка
-    reference_solution : dict
-        Reference решение
-    atlas_file : Path
-        Атлас линий
-    max_shift_pixels : float
-        Максимальный допустимый сдвиг (пиксели)
-    wavelength_tolerance : float
-        Допуск при сопоставлении (Å)
-    
-    Returns:
-    --------
-    dict or None : Калибровочное решение
+    Второй плот после интерактивного отождествления: 14 субплотов в (λ_ref, Δλ) (2 по 7).
+
+    Для каждого среза:
+      X: λ по reference-модели (ref_model(x) для сетки пикселей x)
+      Y: Δλ = slice_model(x) − ref_model(x)
+    Точки — калибровочные (ручные + атласные), кривая — полином среза.
     """
-    logger.info(f"Автоматическая калибровка: {thar_file.name}, порядок {order_num}")
-    
-    # Загрузить ThAr
+    import matplotlib.pyplot as plt
+
+    slices = solution.get('slices', {})
+    if not slices:
+        logger.error("visualize: пустое решение")
+        return False
+    ref_order = solution.get('reference_order', 0)
+    if str(ref_order) not in slices:
+        logger.error(f"visualize: reference_order={ref_order} отсутствует в slices")
+        return False
+
+    ref_model = np.poly1d(slices[str(ref_order)]['model'])
+
+    all_px = [float(k) for s in slices.values() for k in s.get('calib_points', {})]
+    if not all_px:
+        logger.error("visualize: нет calib_points")
+        return False
+    x_grid = np.linspace(min(all_px), max(all_px), 400)
+    lam_ref_grid = ref_model(x_grid)
+
+    orders = sorted(int(k) for k in slices.keys())
+    n = len(orders)
+    ncols = 2 if n > 7 else 1
+    nrows = (n + ncols - 1) // ncols
+
+    fig, grid = plt.subplots(
+        nrows, ncols,
+        figsize=(8 * ncols, 1.8 * nrows),
+        sharex='col', squeeze=False,
+    )
+
+    quality_colors = {'excellent': 'green', 'good': 'blue',
+                      'warning': 'orange', 'critical': 'red'}
+
+    for i, order in enumerate(orders):
+        r, c = i % nrows, i // nrows
+        ax = grid[r, c]
+        sdata = slices[str(order)]
+        smodel = np.poly1d(sdata['model'])
+        color = quality_colors.get(sdata.get('quality', 'good'), 'gray')
+
+        delta_curve = smodel(x_grid) - lam_ref_grid
+
+        if order == ref_order:
+            ax.plot(lam_ref_grid, delta_curve, 'k--', lw=1, alpha=0.6)
+        else:
+            ax.plot(lam_ref_grid, delta_curve, color=color, lw=1.5)
+
+        pts = sdata.get('calib_points', {})
+        if pts:
+            px_arr = np.array([float(k) for k in pts.keys()])
+            wl_arr = np.array([float(v) for v in pts.values()])
+            lam_pts = ref_model(px_arr)
+            delta_pts = wl_arr - lam_pts
+            ax.scatter(lam_pts, delta_pts, s=18, color=color, alpha=0.75,
+                       edgecolor='black', linewidth=0.3, zorder=5)
+
+        ax.axhline(0, color='gray', ls=':', lw=0.5, alpha=0.5)
+
+        title = f"Срез {order}" + (" (REF)" if order == ref_order else "")
+        title += f" | RMS={sdata['rms_angstrom']:.4f} Å"
+        if 'n_manual' in sdata:
+            title += f" | {sdata['n_manual']}+{sdata.get('n_augmented', 0)}"
+        title += f" | {sdata.get('quality', '?')}"
+        ax.text(0.02, 0.92, title, transform=ax.transAxes, fontsize=8, va='top',
+                bbox=dict(boxstyle='round', facecolor=color, alpha=0.2))
+        ax.set_ylabel('Δλ, Å', fontsize=8)
+        ax.grid(True, alpha=0.3, ls=':')
+        ax.tick_params(labelsize=7)
+
+    for i in range(n, nrows * ncols):
+        r, c = i % nrows, i // nrows
+        grid[r, c].set_visible(False)
+
+    for c in range(ncols):
+        grid[nrows - 1, c].set_xlabel('λ_ref, Å', fontsize=10)
+
+    cur_deg = solution.get('poly_degree', solution.get('model_degree', '?'))
+    fig.suptitle(
+        f"Сдвиги решений срезов относительно среза {ref_order}: "
+        f"{solution.get('thar_file', '')} | Степень полинома: {cur_deg}",
+        fontsize=12,
+    )
+    plt.tight_layout(rect=[0, 0, 1, 0.98])
+
+    output_file.parent.mkdir(parents=True, exist_ok=True)
+    plt.savefig(output_file, dpi=150, bbox_inches='tight')
+    logger.info(f"✓ Визуализация решений: {output_file}")
+
+    plt.show(block=block)
+    return True
+
+def calibrate_all_slices_interactive(
+    thar_file: Path,
+    trace_file: Path,
+    atlas_file: Path = Path('thar.dat'),
+    reference_order: int = 4,
+    poly_degree: int = 4,
+    peak_params: dict = None,
+    search_window_px: float = 5.0,
+    gamma: float = 0.4,
+    orders: list = None,
+    rms_excellent: float = 0.03,
+    rms_good: float = 0.09,
+    rms_warning: float = 0.25,
+    wavelength_tolerance: float = 0.5,
+    validate_atlas: bool = True,
+    save_visualization: bool = True,
+    visualization_path: Optional[Path] = None,
+) -> Optional[dict]:
+    """
+    Интерактивная калибровка ВСЕХ 14 срезов одновременно.
+
+    Субплоты разбиты на 2 столбца по 7 срезов (верхний и нижний лучи).
+    Клик по пику в одном срезе находит ту же линию в остальных
+    (окно ±search_window_px << distance_pixels=10 → сосед не перепутается).
+    """
+    import matplotlib.pyplot as plt
+    from matplotlib.widgets import Button, TextBox
+
+    logger.info("=" * 80)
+    logger.info(f"ИНТЕРАКТИВНАЯ КАЛИБРОВКА ВСЕХ СРЕЗОВ: {thar_file.name}")
+    logger.info("=" * 80)
+
     with fits.open(thar_file) as hdul:
-        thar_data = hdul[0].data
-    
-    # Загрузить трассировку
+        thar_data = np.maximum(hdul[0].data, 1e-6)
     trace_data = load_trace_data(trace_file)
     if trace_data is None:
         return None
-    
-    # Извлечь спектр
-    x_coords, flux = extract_order_summed(thar_data, trace_data, order_num)
-    if x_coords is None:
-        return None
-    
-    # Загрузить атлас
     atlas_lines = load_thar_atlas(atlas_file)
     if len(atlas_lines) == 0:
         return None
-    
-    # Найти пики (для auto режима используем find_peaks_for_order)
-    peak_params = {
-        'prominence_sigma': 15.0,
-        'width_range': (1.8, 3.5),
-        'distance_pixels': 10
-    }
-    found_peaks = find_peaks_for_order(x_coords, flux, peak_params)
-    logger.info(f"  Найдено {len(found_peaks)} пиков")
-    
-    # Применить reference модель
-    ref_model = np.poly1d(reference_solution['model'])
-    predicted_wavelengths = ref_model(found_peaks)
-    
-    # Сопоставить с атласом
-    matched_pairs = []
-    for peak_pixel, pred_lambda in zip(found_peaks, predicted_wavelengths):
-        atlas_lambda = find_nearest_line(pred_lambda, atlas_lines)
-        
-        if atlas_lambda is not None:
-            delta_lambda = abs(atlas_lambda - pred_lambda)
-            if delta_lambda < wavelength_tolerance:
-                matched_pairs.append((peak_pixel, atlas_lambda))
-    
-    logger.info(f"  Сопоставлено {len(matched_pairs)}/{len(found_peaks)} линий")
-    
-    if len(matched_pairs) < 5:
-        logger.warning(f"  Недостаточно линий ({len(matched_pairs)} < 5)")
+
+    if peak_params is None:
+        peak_params = {'prominence_sigma': 15.0,
+                       'width_range': (1.8, 3.5),
+                       'distance_pixels': 10}
+    if orders is None:
+        orders = list(range(1, 15))
+
+    x_by_order, flux_by_order, peaks_by_order = {}, {}, {}
+    for o in orders:
+        x, flux = extract_order_summed(thar_data, trace_data, o)
+        if x is None:
+            logger.warning(f"  Срез {o}: извлечь не удалось, пропуск")
+            continue
+        x_by_order[o] = x
+        flux_by_order[o] = flux
+        peaks_by_order[o] = np.asarray(
+            find_peaks_for_order(x, flux, peak_params), dtype=float)
+        logger.info(f"  Срез {o}: {len(peaks_by_order[o])} пиков")
+
+    active_orders = sorted(x_by_order.keys())
+    n = len(active_orders)
+    if n == 0:
         return None
+
+    current_poly_degree = poly_degree
+    marks_storage = {o: [] for o in active_orders}
+
+    while True:
+        ncols = 2 if n > 7 else 1
+        nrows = (n + ncols - 1) // ncols
+        fig, grid = plt.subplots(nrows, ncols, figsize=(18, 1.15 * nrows),
+                                 sharex=True, squeeze=False)
+        fig.canvas.manager.set_window_title(
+            f"pyZeeman - Интерактивная калибровка {thar_file.name} (степень={current_poly_degree})"
+        )
+
+        axes_list = []
+        for i, o in enumerate(active_orders):
+            r, c = i % nrows, i // nrows
+            axes_list.append(grid[r, c])
+        for i in range(n, nrows * ncols):
+            r, c = i % nrows, i // nrows
+            grid[r, c].set_visible(False)
+
+        lines = []
+        for ax, o in zip(axes_list, active_orders):
+            beam = "U" if o <= 7 else "L"
+            color = "#1f77b4" if beam == "U" else "#2ca02c"
+            y = np.clip(flux_by_order[o], 0, None) ** gamma
+            ln, = ax.plot(x_by_order[o], y, lw=0.4, color=color)
+            lines.append(ln)
+            ax.set_ylabel(f"С{o} ({beam})", fontsize=7)
+            ax.tick_params(labelsize=5)
+            ax.grid(True, alpha=0.25, linestyle=':')
+
+        tb_lam = TextBox(fig.add_axes((0.08, 0.01, 0.10, 0.03)), "λ, Å ")
+        tb_gam = TextBox(fig.add_axes((0.22, 0.01, 0.05, 0.03)), "γ ",
+                         initial=f"{gamma:.2g}")
+        btn_done = Button(fig.add_axes((0.85, 0.01, 0.08, 0.03)), "Готово")
+        status = fig.text(0.05, 0.055, "", fontsize=9)
+
+        state = {
+            "marks": {o: list(marks_storage[o]) for o in active_orders},
+            "pending": None,
+            "gamma": gamma,
+            "solution": None,
+            "rejected": None,
+        }
+        art = {"marks": [], "pending": []}
+        def say(msg):
+            status.set_text(msg)
+            print(msg)
+            fig.canvas.draw_idle()
     
-    # Перефитить полином
-    pixels, wavelengths = zip(*matched_pairs)
-    poly_degree = reference_solution['model_degree']
-    new_coeffs = np.polyfit(pixels, wavelengths, poly_degree)
-    new_model = np.poly1d(new_coeffs)
+        def find_peaks_near(px_expected, order):
+            peaks = peaks_by_order[order]
+            if peaks.size == 0:
+                return None
+            i = int(np.argmin(np.abs(peaks - px_expected)))
+            return float(peaks[i]) if abs(peaks[i] - px_expected) <= search_window_px else None
     
-    # RMS
-    residuals = [wavelengths[i] - new_model(pixels[i]) for i in range(len(pixels))]
-    rms = np.sqrt(np.mean(np.array(residuals)**2))
+        def draw_marks():
+            for a in art["marks"]:
+                a.remove()
+            art["marks"] = []
+            for ax, o in zip(axes_list, active_orders):
+                ymax = ax.get_ylim()[1] or 1.0
+                for px, wl in state["marks"][o]:
+                    art["marks"].append(ax.axvline(px, color="r", lw=0.6))
+                    art["marks"].append(
+                        ax.text(px, ymax * 0.85, f"{wl:.4f}", rotation=90,
+                                fontsize=5, va="top", color="r"))
+            fig.canvas.draw_idle()
     
-    # Сдвиг относительно reference
-    mid_pixel = len(x_coords) // 2
-    shift_angstrom = abs(new_model(mid_pixel) - ref_model(mid_pixel))
-    dispersion = abs(new_model(mid_pixel + 1) - new_model(mid_pixel))
-    shift_pixels = shift_angstrom / dispersion if dispersion > 0 else 0
+        def draw_pending():
+            for a in art["pending"]:
+                a.remove()
+            art["pending"] = []
+            if state["pending"] is not None:
+                for ax, o in zip(axes_list, active_orders):
+                    if o in state["pending"]["pos"]:
+                        px = state["pending"]["pos"][o]
+                        art["pending"].append(ax.axvline(px, color="orange",
+                                                         lw=1.1, ls="--"))
+            fig.canvas.draw_idle()
     
-    logger.info(f"  RMS: {rms:.4f} Å, сдвиг: {shift_pixels:.2f} пикс")
+        def on_click(ev):
+            if ev.inaxes not in axes_list or ev.xdata is None:
+                return
+            tb = fig.canvas.toolbar
+            if tb is not None and getattr(tb, "mode", ""):
+                return
+            src_order = active_orders[axes_list.index(ev.inaxes)]
     
-    if shift_pixels > max_shift_pixels:
-        logger.warning(f"  ⚠ Сдвиг превышает лимит ({shift_pixels:.2f} > {max_shift_pixels})")
+            if ev.button == 1:
+                px = find_peaks_near(ev.xdata, src_order)
+                if px is None:
+                    say(f"нет пика вблизи x={ev.xdata:.1f} в срезе {src_order}")
+                    return
+                positions = {}
+                for o in active_orders:
+                    p = find_peaks_near(px, o)
+                    if p is not None:
+                        positions[o] = p
+                state["pending"] = {"src": src_order, "pos": positions}
+                state["rejected"] = None
+                say(f"выбрано в срезе {src_order}; найдено в "
+                    f"{len(positions)}/{n} срезах — введите λ")
+                draw_pending()
     
-    solution = {
-        'thar_file': str(thar_file.name),
-        'order_num': order_num,
-        'model': new_coeffs.tolist(),
-        'model_degree': poly_degree,
-        'calib_points': {str(float(p)): float(w) for p, w in matched_pairs},
-        'rms': float(rms),
-        'n_points': len(matched_pairs),
-        'shift_from_reference_pixels': float(shift_pixels),
-        'reference_used': reference_solution['thar_file']
+            elif ev.button == 3:
+                marks = state["marks"][src_order]
+                if not marks:
+                    return
+                i = int(np.argmin([abs(p - ev.xdata) for p, _ in marks]))
+                wl = marks.pop(i)[1]
+                say(f"удалено λ={wl:.4f} из среза {src_order}")
+                draw_marks()
+    
+        busy = {"clear": False}
+    
+        def clear_lambda():
+            busy["clear"] = True
+            tb_lam.set_val("")
+            busy["clear"] = False
+            tb_lam.stop_typing()
+        def on_lambda(text):
+            if busy["clear"]:
+                return
+            if state["pending"] is None:
+                if text.strip():
+                    say("сначала кликните по пику")
+                return
+            if not text.strip():
+                state["pending"] = None
+                state["rejected"] = None
+                clear_lambda()
+                draw_pending()
+                say("выбор отменён")
+                return
+            try:
+                wl = float(text.strip().replace(",", "."))
+            except ValueError:
+                clear_lambda()
+                state["rejected"] = None
+                say(f"не число: {text!r}")
+                return
+            if not 1000.0 < wl < 30000.0:
+                clear_lambda()
+                state["rejected"] = None
+                say(f"λ={wl} вне 1000–30000 Å")
+                return
+    
+            src = state["pending"]["src"]
+            src_px = state["pending"]["pos"][src]
+    
+            if any(abs(p - src_px) < 1.0 for p, _ in state["marks"][src]):
+                clear_lambda()
+                state["rejected"] = None
+                say(f"эта линия уже отмечена в срезе {src}")
+                return
+    
+            forced = False
+            if validate_atlas:
+                la = find_nearest_line(wl, atlas_lines)
+                delta = abs(la - wl) if la is not None else None
+                ok = (la is not None) and (delta <= wavelength_tolerance)
+    
+                if not ok:
+                    rej = state["rejected"]
+                    repeat = (
+                        rej is not None
+                        and abs(rej["wl"] - wl) < 1e-6
+                        and abs(rej["px"] - src_px) < 1e-6
+                    )
+                    if not repeat:
+                        state["rejected"] = {"wl": wl, "px": src_px}
+                        if la is not None:
+                            say(f"⚠ λ={wl:.4f} нет в атласе. Ближайшая: {la:.4f} "
+                                f"(Δ={delta:.4f} Å > {wavelength_tolerance}). "
+                                f"Enter ещё раз — принудительно; пусто — отмена")
+                        else:
+                            say(f"⚠ λ={wl:.4f} вне диапазона атласа. "
+                                f"Enter ещё раз — принудительно; пусто — отмена")
+                        return
+                    forced = True
+                    logger.info(f"forced accept: λ={wl:.4f}")
+    
+            n_added = 0
+            for o, px in state["pending"]["pos"].items():
+                state["marks"][o].append((px, wl))
+                n_added += 1
+            clear_lambda()
+            state["pending"] = None
+            state["rejected"] = None
+            draw_marks()
+            draw_pending()
+            total = sum(len(m) for m in state["marks"].values())
+            prefix = "⚠ принудительно " if forced else ""
+            say(f"{prefix}λ={wl:.4f} → {n_added} срезов | всего точек {total}")
+    
+        def on_gamma(text):
+            tb_gam.stop_typing()
+            try:
+                g = float(text.strip().replace(",", "."))
+            except ValueError:
+                tb_gam.set_val(f"{state['gamma']:.2g}")
+                return
+            if g <= 0:
+                tb_gam.set_val(f"{state['gamma']:.2g}")
+                return
+            state["gamma"] = g
+            for o, ln in zip(active_orders, lines):
+                ln.set_ydata(np.clip(flux_by_order[o], 0, None) ** g)
+            for ax in axes_list:
+                ax.relim()
+                ax.autoscale_view(scalex=False)
+            draw_marks()
+            draw_pending()
+            say(f"γ={g:.2g}")
+        def build_solution(deg=None):
+            if deg is None:
+                deg = current_poly_degree
+            slices = {}
+            for o in active_orders:
+                aug = augment_slice_with_atlas(
+                    marks=state["marks"][o],
+                    all_peaks=peaks_by_order[o],
+                    atlas_lines=atlas_lines,
+                    poly_degree=deg,
+                    wavelength_tolerance=wavelength_tolerance,
+                )
+                if aug is None:
+                    logger.warning(
+                        f"  Срез {o}: {len(state['marks'][o])} ручных точек "
+                        f"< {deg + 1}, пропуск")
+                    continue
+    
+                rms = aug['rms']
+                if rms <= rms_excellent:
+                    q = "excellent"
+                elif rms <= rms_good:
+                    q = "good"
+                elif rms <= rms_warning:
+                    q = "warning"
+                else:
+                    q = "critical"
+    
+                logger.info(
+                    f"  Срез {o}: {aug['n_manual']} ручных + "
+                    f"{aug['n_augmented']} атласных = {aug['n_total']} | "
+                    f"RMS_all={rms:.4f} Å "
+                    f"(manual={aug['rms_manual']:.4f}, "
+                    f"init={aug['rms_initial']:.4f}) [{q}]")
+    
+                slices[str(o)] = {
+                    "model": aug['model'].c.tolist(),
+                    "model_degree": deg,
+                    "rms_angstrom": rms,
+                    "rms_manual_angstrom": aug['rms_manual'],
+                    "rms_pixels": rms / 0.12,
+                    "n_lines": aug['n_total'],
+                    "n_manual": aug['n_manual'],
+                    "n_augmented": aug['n_augmented'],
+                    "quality": q,
+                    "is_reference": False,
+                    "drift_from_template_pixels": None,
+                    "calib_points": aug['calib_points'],
+                }
+    
+            if not slices:
+                return None
+    
+            ref_order = reference_order if reference_order in active_orders else int(min(slices, key=lambda k: slices[k]["rms_angstrom"]))
+            slices[str(ref_order)]["is_reference"] = True
+            slices[str(ref_order)]["all_peaks"] = [
+                float(p) for p in peaks_by_order[ref_order]
+            ]
+    
+            solution = {
+                "thar_file": thar_file.name,
+                "order_num": ref_order,
+                "reference_order": ref_order,
+                "model": slices[str(ref_order)]["model"],
+                "model_degree": deg,
+                "rms": slices[str(ref_order)]["rms_angstrom"],
+                "poly_degree": deg,
+                "slices": slices,
+            }
+            solution['calib_points'] = slices[str(ref_order)]['calib_points']
+            return solution
+    
+        def finish(_):
+            state["solution"] = build_solution(current_poly_degree)
+            plt.close(fig)
+    
+        tb_lam.on_submit(on_lambda)
+        tb_gam.on_submit(on_gamma)
+        btn_done.on_clicked(finish)
+        fig.canvas.mpl_connect("button_press_event", on_click)
+        fig._keep = (tb_lam, tb_gam, btn_done)
+    
+        # Отрисовать ранее расставленные отметки (если повторный заход)
+        draw_marks()
+    
+        say(f"срезов: {n}; клик по пику → ввод λ → Enter; правый клик — удалить")
+        plt.tight_layout(rect=[0, 0.06, 1, 1])
+        plt.show(block=True)
+    
+        # Сохраняем текущие отметки в marks_storage
+        for o in active_orders:
+            marks_storage[o] = list(state["marks"][o])
+    
+        if state["solution"] is None:
+            state["solution"] = build_solution(current_poly_degree)
+    
+        sol_candidate = state["solution"]
+        if sol_candidate is None:
+            logger.warning("Не удалось построить решение (недостаточно точек). Повторите привязку.")
+            print("\n! Недостаточно точек для построения решения. Пожалуйста, отметьте линии.")
+            continue
+    
+        # Консольное меню выбора дальнейшего действия
+        while True:
+            viz_path = visualization_path or (
+                thar_file.parent / f"{thar_file.stem}_lambda_delta.png")
+            if save_visualization:
+                try:
+                    visualize_solutions_lambda_delta(sol_candidate, viz_path, block=True)
+                except Exception as e:
+                    logger.error(f"Ошибка визуализации решений: {e}")
+    
+            print("\n" + "=" * 60)
+            print(f"РЕЗУЛЬТАТ КАЛИБРОВКИ (степень полинома: {current_poly_degree})")
+            ref_s = sol_candidate['slices'].get(str(sol_candidate['reference_order']), {})
+            print(f"  Опорный срез {sol_candidate['reference_order']}: RMS = {ref_s.get('rms_angstrom', 0.0):.4f} Å")
+            print("=" * 60)
+            print("Выберите дальнейшее действие:")
+            print("  [1] Подтвердить решение (accept)")
+            print("  [2] Изменить степень полинома (change polynomial degree)")
+            print("  [3] Заново сделать привязку к линиям (retry line identification)")
+            print("=" * 60)
+    
+            user_choice = input("Ваш выбор [1/2/3, Enter=1]: ").strip().lower()
+    
+            if user_choice in ["", "1", "y", "yes"]:
+                logger.info(f"✓ Решение подтверждено пользователем (степень {current_poly_degree})")
+                print(f"✓ Решение со степенью {current_poly_degree} принято.\n")
+                return sol_candidate
+    
+            elif user_choice in ["2", "deg", "degree"]:
+                while True:
+                    deg_input = input(f"Введите новую степень полинома (текущая {current_poly_degree}, рекомендуется 3-5, [Enter=отмена]): ").strip()
+                    if not deg_input:
+                        break
+                    try:
+                        new_deg = int(deg_input)
+                        if not (1 <= new_deg <= 9):
+                            print("! Степень полинома должна быть в диапазоне 1..9")
+                            continue
+                        print(f"-> Пересчет решения со степенью {new_deg}...")
+                        recalculated = build_solution(new_deg)
+                        if recalculated is not None:
+                            current_poly_degree = new_deg
+                            sol_candidate = recalculated
+                            state["solution"] = recalculated
+                            print(f"✓ Пересчитано со степенью {new_deg}. Открываю обновленный график...")
+                            break
+                        else:
+                            print(f"! Недостаточно точек для степени {new_deg}.")
+                    except ValueError:
+                        print("! Введите целое число.")
+                # Показываем обновленный график и возвращаемся в меню
+    
+            elif user_choice in ["3", "retry", "r"]:
+                print("-> Возврат к интерактивной привязке линий...")
+                break  # Выходим из консольного меню и перезапускаем окно разметки 14 субплотов
+    
+            else:
+                print("! Неизвестный вариант. Введите 1, 2 или 3.")
+    
+
+
+def calibrate_first_thar_interactive(
+    thar_file: Path,
+    trace_file: Path,
+    order_num: int = 4,
+    atlas_file: Path = Path('thar.dat'),
+    gain: float = 2.78,
+    ron_e: float = 5.6,
+    poly_degree: int = 4,
+    peak_params: Optional[dict] = None
+) -> Optional[dict]:
+    """
+    Интерактивная калибровка первого ThAr кадра (reference) для всех 14 срезов.
+    """
+    return calibrate_all_slices_interactive(
+        thar_file=thar_file,
+        trace_file=trace_file,
+        atlas_file=atlas_file,
+        reference_order=order_num,
+        poly_degree=poly_degree,
+        peak_params=peak_params,
+        save_visualization=True,
+    )
+
+
+def calibrate_other_thar_auto(
+    thar_file: Path,
+    trace_file: Path,
+    reference_solution: dict,
+    atlas_file: Path = Path('thar.dat'),
+    reference_order: int = 4,
+    wavelength_tolerance: float = 0.25,
+    max_shift_pixels: float = 3.0,
+    min_points: int = 5,
+    peak_params: dict = None,
+    rms_excellent: float = 0.03,
+    rms_good: float = 0.09,
+    rms_warning: float = 0.25,
+) -> Optional[dict]:
+    """
+    Авто-калибровка последующего ThAr кадра ночи по опорному решению (reference_solution).
+    Связывает пики через опорные точки среза с учетом физического дрейфа ночи
+    и строит робастный взвешенный полином с sigma-clipping.
+    """
+    logger.info("=" * 80)
+    logger.info(f"АВТО-КАЛИБРОВКА: {thar_file.name} "
+                f"(по {reference_solution.get('thar_file', 'reference')})")
+    logger.info("=" * 80)
+
+    with fits.open(thar_file) as hdul:
+        thar_data = np.maximum(hdul[0].data, 1e-6)
+    trace_data = load_trace_data(trace_file)
+    if trace_data is None:
+        return None
+    atlas_lines = load_thar_atlas(atlas_file)
+    if len(atlas_lines) == 0:
+        return None
+
+    if peak_params is None:
+        peak_params = {'prominence_sigma': 5.0,
+                       'width_range': (1.0, 7.5),
+                       'distance_pixels': 10}
+
+    ref_slices = reference_solution.get("slices", {})
+    poly_degree = reference_solution.get("poly_degree", 4)
+    slices_out = {}
+
+    for order in range(1, 15):
+        ref = ref_slices.get(str(order))
+        if ref is None:
+            continue
+
+        x, flux = extract_order_summed(thar_data, trace_data, order)
+        if x is None:
+            logger.warning(f"  Срез {order}: извлечь не удалось")
+            continue
+        peaks = np.asarray(find_peaks_for_order(x, flux, peak_params), dtype=float)
+
+        ref_pts = ref.get("calib_points", {})
+        matched_pairs = []
+        unmatched_peaks = list(peaks)
+        slice_drift_px = 0.0
+
+        if ref_pts and len(peaks) >= min_points:
+            matched_pairs, unmatched_peaks = match_peaks(
+                peaks.tolist(), ref_pts, search_radius_pixels=max_shift_pixels
+            )
+            if matched_pairs:
+                offsets = [m['pixel_offset'] for m in matched_pairs]
+                slice_drift_px = float(np.median(offsets))
+
+        all_matched_px = [m['found_pixel'] for m in matched_pairs]
+        all_matched_wl = [m['wavelength'] for m in matched_pairs]
+        weights = [5.0] * len(all_matched_px)
+
+        if len(all_matched_px) >= poly_degree + 1:
+            temp_model = fit_dispersion_poly(all_matched_px, all_matched_wl, poly_degree)
+        elif 'model' in ref:
+            temp_model = np.poly1d(ref['model'])
+        else:
+            temp_model = None
+
+        if temp_model is not None and len(unmatched_peaks) > 0:
+            pred_wls = temp_model(np.array(unmatched_peaks) - slice_drift_px)
+            for p_unm, w_pred in zip(unmatched_peaks, pred_wls):
+                la = find_unambiguous_atlas_line(
+                    float(w_pred), atlas_lines, max_dist=wavelength_tolerance, min_separation=0.10
+                )
+                if la is not None:
+                    all_matched_px.append(float(p_unm))
+                    all_matched_wl.append(float(la))
+                    weights.append(1.0)
+
+        if len(all_matched_px) < min_points:
+            logger.info(f"  Срез {order}: {len(all_matched_px)} совпадений < {min_points} "
+                        f"→ reference-модель")
+            slices_out[str(order)] = {
+                "model": ref["model"],
+                "model_degree": ref["model_degree"],
+                "rms_angstrom": ref["rms_angstrom"],
+                "rms_pixels": ref.get("rms_pixels", 0.0),
+                "n_lines": len(all_matched_px),
+                "quality": ref.get("quality", "unknown"),
+                "is_reference": False,
+                "drift_from_template_pixels": slice_drift_px,
+                "calib_points": {},
+            }
+            continue
+
+        all_matched_px = np.array(all_matched_px, dtype=float)
+        all_matched_wl = np.array(all_matched_wl, dtype=float)
+        weights = np.array(weights, dtype=float)
+        srt = np.argsort(all_matched_px)
+        all_matched_px = all_matched_px[srt]
+        all_matched_wl = all_matched_wl[srt]
+        weights = weights[srt]
+
+        model, kept_mask = fit_dispersion_poly(
+            all_matched_px.tolist(),
+            all_matched_wl.tolist(),
+            poly_degree,
+            weights=weights,
+            niter=5,
+            sigclip=2.5,
+            max_residual=max(wavelength_tolerance, 0.20),
+            return_mask=True,
+        )
+
+        clean_px = all_matched_px[kept_mask]
+        clean_wl = all_matched_wl[kept_mask]
+        rms = float(np.sqrt(np.mean((clean_wl - model(clean_px)) ** 2)))
+
+        if rms <= rms_excellent:
+            q = "excellent"
+        elif rms <= rms_good:
+            q = "good"
+        elif rms <= rms_warning:
+            q = "warning"
+        else:
+            q = "critical"
+
+        logger.info(f"  Срез {order:2d}: {len(clean_px)} линий (дрейф {slice_drift_px:+.2f} px), "
+                    f"RMS={rms:.4f} Å [{q}]")
+        slices_out[str(order)] = {
+            "model": model.c.tolist(),
+            "model_degree": poly_degree,
+            "rms_angstrom": rms,
+            "rms_pixels": rms / 0.12,
+            "n_lines": len(clean_px),
+            "quality": q,
+            "is_reference": False,
+            "drift_from_template_pixels": slice_drift_px,
+            "calib_points": {str(float(p)): float(w) for p, w in zip(clean_px, clean_wl)},
+        }
+
+    if not slices_out:
+        return None
+
+    ref_order = reference_order if str(reference_order) in slices_out else int(min(slices_out, key=lambda k: slices_out[k]["rms_angstrom"]))
+    slices_out[str(ref_order)]["is_reference"] = True
+
+    return {
+        "thar_file": thar_file.name,
+        "order_num": ref_order,
+        "reference_order": ref_order,
+        "model": slices_out[str(ref_order)]["model"],
+        "model_degree": poly_degree,
+        "rms": slices_out[str(ref_order)]["rms_angstrom"],
+        "calib_points": slices_out[str(ref_order)]["calib_points"],
+        "poly_degree": poly_degree,
+        "slices": slices_out,
     }
-    
-    return solution
 
-
-# =============================================================================
-# КАЛИБРОВКА ВСЕХ СРЕЗОВ
-# =============================================================================
 
 def calibrate_all_slices_auto(
     thar_file: Path,
@@ -355,480 +971,148 @@ def calibrate_all_slices_auto(
     pixel_tolerance: float = 0.5,
     wavelength_tolerance: float = 0.5,
     peak_params: dict = None,
-    compare_template: bool = True
+    compare_template: bool = False
 ) -> Optional[dict]:
     """
-    Калибрует все срезы (кроме reference) автоматически
-    
-    Parameters:
-    -----------
-    thar_file : Path
-        Путь к ThAr файлу
-    trace_file : Path
-        Путь к трассировке
-    reference_order : int
-        Номер опорного среза (уже откалиброван)
-    reference_solution : dict
-        Решение для опорного среза
-    atlas_file : Path
-        Атлас линий
-    poly_degree : int
-        Степень полинома для каждого среза
-    rms_excellent, rms_good, rms_warning : float
-        Пороги качества в Ангстремах
-    
-    Returns:
-    --------
-    dict : Полное решение для всех 14 срезов
+    Автоматическая калибровка всех срезов последующих ThAr спектров ночи.
     """
-    logger.info("="*80)
-    logger.info(f"КАЛИБРОВКА ВСЕХ СРЕЗОВ: {thar_file.name}")
-    logger.info(f"Опорный срез: {reference_order}")
-    logger.info("="*80)
+    return calibrate_other_thar_auto(
+        thar_file=thar_file,
+        trace_file=trace_file,
+        reference_solution=reference_solution,
+        atlas_file=atlas_file,
+        reference_order=reference_order,
+        wavelength_tolerance=wavelength_tolerance,
+        peak_params=peak_params,
+        rms_excellent=rms_excellent,
+        rms_good=rms_good,
+        rms_warning=rms_warning,
+    )
 
-    import matplotlib.pyplot as plt # удалить после отладки
-    plt.ion()
-    
-    # Загрузить ThAr
-    with fits.open(thar_file) as hdul:
-        thar_data = hdul[0].data
-        header = hdul[0].header
-        thar_data = np.maximum(thar_data, 1e-6)
-    
-    # Загрузить трассировку
-    trace_data = load_trace_data(trace_file)
-    if trace_data is None:
-        return None
-    
-    # Загрузить атлас
-    atlas_lines = load_thar_atlas(atlas_file)
-    if len(atlas_lines) == 0:
-        return None
-    
-    # Reference модель
-  #  ref_model = np.poly1d(reference_solution['model'])
-  #  calib_points = reference_solution['calib_points']
-    
-    # Результаты для всех срезов
-    all_slices = {}
-    
-    # Используем переданные параметры или значения по умолчанию
-    if peak_params is None:
-        peak_params = {
-            'prominence_sigma': 15.0,
-            'width_range': (1.8, 3.5),
-            'distance_pixels': 10
-        }
 
-    # ШАГ 1: Калибровать опорный срез ЭТОГО ThAr
-    logger.info(f"\nШаг 1: Калибровка опорного среза {reference_order} для {thar_file.name}...")
-    
-    x_coords_ref, flux_ref = extract_order_summed(thar_data, trace_data, reference_order)
-    if x_coords_ref is None:
-        logger.error("Не удалось извлечь опорный срез")
-        return None
-    
-    # Найти пики в опорном срезе
-    ref_all_peaks = find_peaks_for_order(x_coords_ref, flux_ref, peak_params)
-    logger.info(f"  Найдено {len(ref_all_peaks)} пиков в опорном срезе")
 
-    #Сопоставить пики с интерактивным решением
 
-    matched_pairs, unmatched = match_peaks(ref_all_peaks, reference_solution['calib_points'], pixel_tolerance)
-  
-    logger.info(f"  Сопоставлено {len(matched_pairs)} пиков с опорным решением. {len(unmatched)} не было сопоставлено!")
 
-    matched_pixels = [pair['found_pixel'] for pair in matched_pairs]
-    wavelengths = [pair['wavelength'] for pair in matched_pairs]
-    disp_model = fit_dispersion_poly(matched_pixels, wavelengths, poly_degree)
-      
- #   ref_wls_interactive = [float(w) for w in reference_solution['calib_points'].values()]
-    ref_wls_full = sorted(set(wavelengths) | set(atlas_lines.tolist()))
-        
-    unmatched_lambda = disp_model(unmatched)
-    unm_atlas_lmb = [find_nearest_line(l, ref_wls_full) for l in unmatched_lambda]
-  #     Добавить фильтрацию по величине разницы м/у атласом и найденным 
-  #       mask_false_wl = np.abs(unm_lambda_o - unm_lmb_o) < wavelength_tolerance
-    all_pixels = np.array(matched_pixels + unmatched)
-    all_wavelengths = np.array(wavelengths + unm_atlas_lmb)
-    sort_indices = np.argsort(all_pixels)
-
-    ref_model_current = fit_dispersion_poly(all_pixels[sort_indices], all_wavelengths[sort_indices], poly_degree)
-    ref_coeffs_current = ref_model_current.c
-    residuals_ref = [sorted(all_wavelengths)[i] - ref_model_current(sorted(all_pixels)[i]) for i in range(len(all_pixels))]
-    rms_ref = np.sqrt(np.mean(np.array(residuals_ref)**2))
-    
-    logger.info(f"  В спектре найдено {len(all_wavelengths)} линий атласа ThAr для сопоставления")
-    logger.info(f"  Опорный срез: RMS={rms_ref:.4f} Å, {len(all_wavelengths)} линий")
-    
-    # Сохранить откалиброванный опорный срез
-    all_slices[str(reference_order)] = {
-        'model': ref_coeffs_current.tolist(),
-        'model_degree': poly_degree,
-        'rms_angstrom': float(rms_ref),
-        'rms_pixels': float(rms_ref / 0.12),
-        'n_lines': len(all_pixels),
-        'quality': 'excellent' if rms_ref <= rms_excellent else ('good' if rms_ref <= rms_good else 'warning'),
-        'is_reference': True,
-        'drift_from_template_pixels': None,
-        'calib_points':{float(pixel): float(wavelength) for pixel, wavelength in zip(all_pixels[sort_indices], all_wavelengths[sort_indices])},
-        'all_peaks': ref_all_peaks.tolist() if isinstance(ref_all_peaks, np.ndarray) else list(ref_all_peaks)
-    }
-#===============================
-    if compare_template:
-        thar_dir = thar_file.parent
-        # Автоматически выбираем первый ThAr из reference_solution
-        template_filename = reference_solution.get('thar_file')
-        template_path = thar_dir / template_filename
-        
-        with fits.open(template_path) as hdut:
-                templ_data = hdut[0].data
-                header = hdut[0].header
-                templ_data = np.maximum(templ_data,1e-6)
-        
-        x_coords_templ, flux_templ = extract_order_summed(templ_data, trace_data, reference_order)
-        
-        if plt.fignum_exists(1):
-            plt.close(1)
-        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15, 8), num=1)
-        fig.canvas.manager.window.move(1920, 100)
-
-        pix_template, = ax1.plot(x_coords_templ, flux_templ,'b-')
-        pix1, = ax1.plot(x_coords_ref, flux_ref,'r--')
-    # plt.vlines(x=ref_wls_interactive, ymin=0,ymax=11000,ls=':',colors='red')
-        ax1.set_xlim(1285,1389)
-
-        ref_model_template = np.poly1d(reference_solution['model'])
-
-        wl_template, = ax2.plot(ref_model_template(x_coords_templ), flux_templ,'b-')   
-        wl_ref, = ax2.plot(ref_model_current(x_coords_ref),flux_ref, 'r-')
-        ax2.set_xlim(4410,4480)
-        plt.tight_layout()
-        plt.draw()
-        plt.pause(0.1)
- #==========================   
-    # Использовать ОБНОВЛЁННЫЕ длины волн для остальных срезов
-    ref_wls = all_wavelengths[sort_indices]
-    logger.info(f"  Обновлённые ref_wls: {len(ref_wls)} линий")
-
-    # Калибруем остальные срезы (используем те же peak_params)
-    for order_num in range(1, 15):
-        if order_num == reference_order:
-            continue  # Уже добавлен
-        
-        logger.info(f"\nКалибровка среза {order_num}...")
-        
-        # Извлечь спектр
-        x_coords, flux = extract_order_summed(thar_data, trace_data, order_num)
-        # Тесты с визуализацией
-#        fig1d = None
-#        ax1d = None
-#        fig1d, ax1d = plot_extracted_spectrum(x_coords, flux, order_num, ax=ax1d)
-        if x_coords is None:
-            logger.warning(f"  Пропуск среза {order_num}: не удалось извлечь")
-            continue
-        
-        # Найти пики
-        found_peaks = find_peaks_for_order(x_coords, flux, peak_params)
- #       found_peaks = find_and_plot_lines(x_coords, flux,ax1d, **peak_params)
- #       plt.vlines(x=pixels_ref, ymin=0,ymax=1500,ls=':')
-        
-        if len(found_peaks) < 6:
-            logger.warning(f"  Пропуск среза {order_num}: мало пиков ({len(found_peaks)})")
-            continue
-        
-        matched_pairs_o, unmatched_o = match_peaks(found_peaks, all_slices[str(reference_order)]['calib_points'], 3)
-        pixls = [pair['found_pixel'] for pair in matched_pairs_o]
-        wavelengths = [pair['wavelength'] for pair in matched_pairs_o]
-        disp_model_o = fit_dispersion_poly(pixls, wavelengths, poly_degree)
-        unm_lambda_o = np.array(disp_model_o(unmatched_o))
-        unm_lmb_o = [find_nearest_line(l, ref_wls_full) for l in unm_lambda_o]
-  #     Добавить фильтрацию по величине разницы м/у атласом и найденным 
-  #       mask_false_wl = np.abs(unm_lambda_o - unm_lmb_o) < wavelength_tolerance
-
-        # Сопоставить с интерактивно найденными точками, используя ОБНОВЛЁННУЮ модель
-        # matched_pairs = []
-        # for peak_pixel in found_peaks:
-        #     pred_lambda = ref_model_current(peak_pixel)  # Используем НОВУЮ модель!
-        #     atlas_lambda = find_nearest_line(pred_lambda, ref_wls)
-            
-        #     if atlas_lambda is not None:
-        #         if abs(atlas_lambda - pred_lambda) < wavelength_tolerance:
-        #             matched_pairs.append((peak_pixel, atlas_lambda))
-    
-        # if len(matched_pairs) < 5:
-        #     logger.warning(f"  Пропуск среза {order_num}: мало сопоставлений ({len(matched_pairs)})")
-        #     continue
-
-    #    plt.figure(2)
-        # ref_sp, = plt.plot(ref_model_current(x_coords), flux)
-        # plt.draw()
-        # input("check plots") 
-        # ref_sp.remove()
-    #    plt.vlines(x=[lmb[1] for lmb in matched_pairs], ymin=0,ymax=1100,ls=':',colors='red')
-    #    plt.vlines(x=ref_model_current(found_peaks), ymin=0,ymax=1200,colors='green')
-    #    plt.tight_layout()
-
-               
-        # Подогнать полином
-
-        pixels_o = np.array(pixls + unmatched_o)
-        wavelengths_o = np.array(wavelengths + unm_lmb_o)
-        sort_indices_o = np.argsort(pixels_o)
-        disp_model_o = fit_dispersion_poly(pixels_o[sort_indices_o], wavelengths_o[sort_indices_o], poly_degree)
-        coeffs_o = disp_model_o.c
-        # Вычислить RMS
-        residuals_o = [sorted(wavelengths_o)[i] - disp_model_o(sorted(pixels_o)[i]) for i in range(len(pixels_o))]
-        rms_o = np.sqrt(np.mean(np.array(residuals_o)**2))
-        rms_pix_o = rms_o / 0.12  # Приблизительная дисперсия
-        
-        # Определить качество
-        if rms_o <= rms_excellent:
-            quality = 'excellent'
-            symbol = '✅'
-        elif rms_o <= rms_good:
-            quality = 'good'
-            symbol = '✓'
-        elif rms_o <= rms_warning:
-            quality = 'warning'
-            symbol = '⚠'
-        else:
-            quality = 'critical'
-            symbol = '✗'
-      
-        # Логировать
-        log_func = logger.info if quality in ['excellent', 'good'] else logger.warning
-        log_func(f"  Срез {order_num}: RMS={rms_o:.4f} Å ({rms_pix_o:.3f} пикс), "
-                f"{len(wavelengths_o)} линий, качество: {quality} {symbol}")
-        
-        # Сохранить результат
-        all_slices[str(order_num)] = {
-            'model': coeffs_o.tolist(),
-            'model_degree': poly_degree,
-            'rms_angstrom': float(rms_o),
-            'rms_pixels': float(rms_pix_o),
-            'n_lines': len(wavelengths_o),
-            'quality': quality,
-            'is_reference': False,
-            'drift_from_template_pixels': None,
-            'calib_points': {float(pixel): float(wavelength) for pixel, wavelength in zip(pixels_o[sort_indices_o], wavelengths_o[sort_indices_o])}
-        }
-    
-    # Формируем полное решение
-    import datetime
-    full_solution = {
-        'thar_file': str(thar_file.name),
-        'reference_order': reference_order,
-        'poly_degree': poly_degree,
-        'slices': all_slices
-    }
-    
-    logger.info("\n" + "="*80)
-    logger.info(f"Откалибровано срезов: {len(all_slices)}/14")
-    logger.info("="*80)
-    
-    return full_solution
 
 
 # =============================================================================
 # ВИЗУАЛИЗАЦИЯ
 # =============================================================================
-
 def visualize_all_slices_calibration(calibration_data: dict, output_file: Path) -> bool:
     """
-    Создаёт визуализацию сдвигов длин волн всех 14 срезов относительно опорного
-    
-    14 графиков друг под другом:
-    - X: Пиксель
-    - Y: Δλ = λ_slice(pixel) - λ_reference(pixel) [Ангстремы]
-    
-    Parameters:
-    -----------
-    calibration_data : dict
-        Полное решение калибровки со всеми срезами
-    output_file : Path
-        Путь для сохранения PNG файла
-    
-    Returns:
-    --------
-    bool : True если визуализация создана успешно
+    Создаёт сводную визуализацию калибровки для всех 14 срезов (сетка 2 столбца по 7 строк):
+    - Для каждого среза отображаются невязки фита к линиям атласа: Δλ = λ_atlas - λ_model(px).
+    - В углу субплота выводится информация о качестве (RMS, число линий) и среднем дрейфе
+      относительно первого опорного кадра ночи (reference_solution.json).
     """
     try:
         import matplotlib.pyplot as plt
-        
-        slices = calibration_data['slices']
-        reference_order = calibration_data['reference_order']
+
+        slices = calibration_data.get('slices', {})
+        if not slices:
+            logger.error("visualize_all_slices_calibration: нет данных срезов в calibration_data")
+            return False
+
+        reference_order = calibration_data.get('reference_order', 4)
         reference_solution = load_calibration_solution(output_file.parent / "reference_solution.json")
 
-        # Получить опорную модель
-        ref_slice = slices[str(reference_order)]
-        ref_model = np.poly1d(ref_slice['model'])
-        
-        # Создать 14 субплотов друг под другом
-        fig, axes = plt.subplots(14, 1, figsize=(16, 20), sharex=True)
-        
-        x = np.linspace(0, 4600, 100)
-        
-        # Цвета для качества
+        orders = sorted(int(k) for k in slices.keys())
+        n = len(orders)
+        ncols = 2 if n > 7 else 1
+        nrows = (n + ncols - 1) // ncols
+
+        fig, grid = plt.subplots(
+            nrows, ncols,
+            figsize=(16, 2.0 * nrows),
+            sharex='col', squeeze=False
+        )
+
         quality_colors = {
             'excellent': 'green',
             'good': 'blue',
             'warning': 'orange',
             'critical': 'red'
         }
-        
-        # Вычисляем сдвиги опорного спектра относительно референсного решения
-        ref_shift_points_x = []
-        ref_shift_points_y = []
-        
-        if 'calib_points' in ref_slice and 'calib_points' in reference_solution:
-            ref_calib_points = ref_slice['calib_points']  # {пиксель: длина_волны}
-            ref_solution_points = reference_solution['calib_points']  # {пиксель: длина_волны}
-            
-            # Находим общие пиксели в обоих решениях
-            common_pixels = set(ref_calib_points.keys()) & set(ref_solution_points.keys())
-            
-            for pixel_str in common_pixels:
-                pixel = float(pixel_str)
-                # Длина волны в опорном решении
-                ref_lambda = ref_calib_points[pixel_str]
-                # Длина волны в референсном решении
-                solution_lambda = ref_solution_points[pixel_str]
-                # Сдвиг: опорное - референсное
-                delta_lambda = ref_lambda - solution_lambda
-                ref_shift_points_x.append(pixel)
-                ref_shift_points_y.append(delta_lambda)
-        
-        print(f"Опорный срез: {len(ref_shift_points_x)} точек сдвига относительно референсного решения")
 
-        for i, order_num in enumerate(sorted([int(k) for k in slices.keys()])):
-            ax = axes[i]
-            slice_data = slices[str(order_num)]
-            slice_model = np.poly1d(slice_data['model'])
-            
-            # Вычислить полином сдвига
-            if order_num == reference_order:
-                # Опорный срез: сдвиг относительно референсного решения
-                shift_values = ref_model(x) - np.poly1d(reference_solution['model'])(x)
-                
-                # Отождествленные точки (круги) - сдвиги относительно референсного
-                shift_points_x = ref_shift_points_x
-                shift_points_y = ref_shift_points_y
-                
-                # ВСЕ найденные пики (крестики) - для визуального контроля
-                all_peaks_x = []
-                all_peaks_y = []
-                if 'all_peaks' in ref_slice:
-                    all_peaks_x = ref_slice['all_peaks']
-                    # Для всех найденных пиков вычисляем сдвиг относительно референсного
-                    all_peaks_y = [ref_model(pixel) - np.poly1d(reference_solution['model'])(pixel) 
-                                  for pixel in all_peaks_x]
-            else:
-                # Сдвиг: Δλ(pixel) = λ_slice(pixel) - λ_ref(pixel)
-                shift_values = slice_model(x) - ref_model(x)
-                
-                # Точки сдвига: используем собственные calib_points этого среза
-                shift_points_x = []
-                shift_points_y = []
-                
-                if 'calib_points' in slice_data:
-                    slice_calib_points = slice_data['calib_points']
-                    
-                    for pixel_str, slice_lambda in slice_calib_points.items():
-                        pixel = float(pixel_str)
-                        # Длина волны в этой точке по reference модели
-                        ref_lambda = ref_model(pixel)
-                        # Сдвиг
-                        delta_lambda = slice_lambda - ref_lambda
-                        shift_points_x.append(pixel)
-                        shift_points_y.append(delta_lambda)
-            
-            # Цвет по качеству
-            quality = slice_data.get('quality', 'good')
-            color = quality_colors.get(quality, 'blue')
-            
-            # Вычислить индивидуальный диапазон Y для этого среза
-            # Объединяем сдвиги кривой и точек
-            all_y_values = list(shift_values)
-            if shift_points_y:
-                all_y_values.extend(shift_points_y)
-            
-            if all_y_values:
-                y_min = np.min(all_y_values)
-                y_max = np.max(all_y_values)
-                y_range = y_max - y_min
-                
-                # Добавляем запас 20% для визуальной чистоты
-                if y_range > 0:
-                    margin = y_range * 1.15  # зумируем вглубь графика
-                    ylim_min = y_min - margin
-                    ylim_max = y_max + margin
-                else:
-                    # Если нет сдвига (reference с нулевыми значениями)
-                    ylim_min, ylim_max = -0.03, 0.03
-            else:
-                ylim_min, ylim_max = -0.1, 0.1
-            
-            # Рисуем полином сдвига
-            ax.plot(x, shift_values, color=color, linewidth=2, alpha=0.8)
-            
-            # Рисуем точки сдвига (отождествленные)
-            if shift_points_x:
-                ax.scatter(shift_points_x, shift_points_y, 
-                          color=color, s=30, alpha=0.6, marker='o', label='Отождествленные')
-            
-            # Для reference рисуем ВСЕ найденные пики (крестиками)
-            if order_num == reference_order and all_peaks_x:
-                ax.scatter(all_peaks_x, all_peaks_y, 
-                          color='gray', s=20, alpha=0.4, marker='x', label='Все найденные')
-            
-            # Горизонтальная линия на нуле
-            ax.axhline(0, color='gray', linestyle='--', linewidth=1, alpha=0.5)
-            
-            # Заголовок для каждого среза
-            title = f"Срез {order_num}"
-            if order_num == reference_order:
-                title += " (REF)"
-                # Добавляем информацию о сдвиге относительно референсного
-                if ref_shift_points_y:
-                    rms_ref_shift = np.sqrt(np.mean(np.array(ref_shift_points_y) ** 2))
-                    title += f" | REF_shift={rms_ref_shift:.4f} Å"
-            title += f" | RMS={slice_data['rms_angstrom']:.4f} Å"
-            title += f" | {slice_data['n_lines']} линий"
-            title += f" | {quality}"
-            
-            ax.text(0.01, 0.95, title, transform=ax.transAxes,
-                   fontsize=9, verticalalignment='top',
-                   bbox=dict(boxstyle='round', facecolor=color, alpha=0.3))
-            
-            # Настройки осей
-            ax.set_ylabel('Δλ (Å)', fontsize=9)
-            ax.grid(True, alpha=0.3, linestyle=':')
-            ax.set_ylim(-0.6, 0.6)
-            
-            # Убираем метки X для всех кроме последнего
-            if i < 13:
-                ax.set_xticklabels([])
-        
-        # Метка X только для нижнего графика
-        axes[-1].set_xlabel('Пиксель', fontsize=12, fontweight='bold')
-        
-        # Общий заголовок
-        fig.suptitle(f'Сдвиги длин волн относительно среза №{reference_order}: {calibration_data["thar_file"]}\n'
-                    f'Опорный срез показывает сдвиг относительно референсного решения',
-                    fontsize=14, fontweight='bold')
-        
-        plt.tight_layout(rect=[0, 0, 1, 0.98])
+        all_drifts = []
+
+        for i, order in enumerate(orders):
+            r, c = i % nrows, i // nrows
+            ax = grid[r, c]
+            slice_data = slices[str(order)]
+            model = np.poly1d(slice_data['model'])
+            color = quality_colors.get(slice_data.get('quality', 'good'), 'gray')
+
+            pts = slice_data.get('calib_points', {})
+            px_arr = np.array([float(k) for k in pts.keys()]) if pts else np.array([])
+            wl_arr = np.array([float(v) for v in pts.values()]) if pts else np.array([])
+
+            if len(px_arr) > 0:
+                residuals = wl_arr - model(px_arr)
+                ax.scatter(wl_arr, residuals, s=18, color=color, alpha=0.8,
+                           edgecolor='black', linewidth=0.3, zorder=5)
+
+            drift_str = "дрейф: 0.00 px (REF)"
+            if reference_solution:
+                ref_slices = reference_solution.get('slices', {})
+                ref_sdata = ref_slices.get(str(order))
+                if ref_sdata and 'calib_points' in ref_sdata and pts:
+                    ref_pts = ref_sdata['calib_points']
+                    d_pixels = []
+                    for p_cur, w_cur in zip(px_arr, wl_arr):
+                        for p_ref_str, w_ref in ref_pts.items():
+                            if abs(float(w_ref) - w_cur) < 0.02:
+                                d_pixels.append(p_cur - float(p_ref_str))
+                                break
+                    if d_pixels:
+                        med_drift = float(np.median(d_pixels))
+                        all_drifts.append(med_drift)
+                        drift_str = f"дрейф: {med_drift:+.2f} px"
+                    else:
+                        drift_str = "дрейф: н/д"
+                elif calibration_data.get('thar_file') == reference_solution.get('thar_file'):
+                    drift_str = "опорный кадр"
+
+            ax.axhline(0, color='black', linestyle='--', linewidth=0.8, alpha=0.6)
+            ax.axhspan(-0.05, 0.05, color='gray', alpha=0.10)
+
+            beam = "U" if order <= 7 else "L"
+            title = f"Срез {order:02d} ({beam})" + (" [REF]" if order == reference_order else "")
+            title += f" | RMS={slice_data['rms_angstrom']:.4f} Å | {slice_data.get('n_lines', len(px_arr))} лин. | {drift_str}"
+            ax.text(0.02, 0.90, title, transform=ax.transAxes, fontsize=8, va='top',
+                    bbox=dict(boxstyle='round,pad=0.2', facecolor=color, alpha=0.25))
+
+            ax.set_ylabel("Δλ (невязка), Å", fontsize=8)
+            ax.set_ylim(-0.25, 0.25)
+            ax.grid(True, alpha=0.25, linestyle=':')
+            ax.tick_params(labelsize=7)
+
+        for i in range(n, nrows * ncols):
+            r, c = i % nrows, i // nrows
+            grid[r, c].set_visible(False)
+
+        for c in range(ncols):
+            grid[nrows - 1, c].set_xlabel("Длина волны λ, Å", fontsize=10, fontweight='bold')
+
+        mean_drift_info = f" | Средний дрейф ночи: {np.mean(all_drifts):+.2f} px" if all_drifts else ""
+        fig.suptitle(
+            f"Калибровка ThAr (невязки к линиям атласа): {calibration_data.get('thar_file', '')}\n"
+            f"Опорный срез: №{reference_order}{mean_drift_info}",
+            fontsize=12, fontweight='bold'
+        )
+
+        plt.tight_layout(rect=[0, 0, 1, 0.97])
+        output_file.parent.mkdir(parents=True, exist_ok=True)
         plt.savefig(output_file, dpi=150, bbox_inches='tight')
-        logger.info(f"✓ Визуализация сохранена: {output_file}")
-        plt.close()
-        
+        logger.info(f"✓ Диагностический график калибровки сохранён: {output_file}")
+        plt.close(fig)
         return True
     except Exception as e:
         logger.error(f"Ошибка создания визуализации: {e}")
         import traceback
         traceback.print_exc()
         return False
+
 
 
 def visualize_reference_order_all_thars(

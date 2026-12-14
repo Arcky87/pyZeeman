@@ -20,10 +20,15 @@ def list_subtractor(list_name, subtrahend_name, stype):
             prihdr = hdulist[0].header
             hdulist.close()
 
+            if prihdr.get('HIERARCH ' + stype.upper() + '_SUBTRACTED', False):
+                print(f"Frame {name} already has {stype} subtracted, skipping to avoid double subtraction.")
+                continue
+
             if data.shape[0]==delta.shape[0] and data.shape[1]==delta.shape[1]:
                 data=numpy.float32(data)-delta
                 data=maximum(data, 1e-6) # убираем отрицательные значения
                 prihdr['HISTORY'] = stype+' subtracted'
+                prihdr['HIERARCH ' + stype.upper() + '_SUBTRACTED'] = (True, stype + ' subtracted')
                 hdu = pyfits.PrimaryHDU(data, prihdr)
                 hdulist = pyfits.HDUList([hdu])
                 hdulist.writeto(name, overwrite=True)

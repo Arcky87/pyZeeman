@@ -302,46 +302,121 @@ def find_nearest_line(reference, atlas):
     else:
         return right_neighbor
     
-def fit_dispersion_poly(pixel_coords, lambda_coords, poly_deg):
+def find_unambiguous_atlas_line(reference, atlas, max_dist=0.25, min_separation=0.10):
     """
-    Робастная подгонка полинома с автоматической 3σ фильтрацией выбросов.
-    
-    Выполняет одну итерацию sigma-clipping для отсечения выбросов,
-    затем подгоняет полином на отфильтрованных данных.
-    
+    Находит однозначную линию в атласе вблизи reference.
+    Если в пределах max_dist найдено несколько линий атласа, линия принимается
+    ТОЛЬКО если ближайшая линия ближе второй ближайшей как минимум на min_separation (Å).
+    Иначе совпадение отбрасывается как неоднозначное (ambiguous).
+    """
+    atlas_arr = np.asarray(atlas, dtype=float)
+    if len(atlas_arr) == 0:
+        return None
+    idx = np.searchsorted(atlas_arr, reference, side="left")
+    cand_indices = []
+    for cand in (idx - 1, idx, idx + 1):
+        if 0 <= cand < len(atlas_arr):
+            cand_indices.append(cand)
+    in_window = [i for i in cand_indices if abs(atlas_arr[i] - reference) <= max_dist]
+    if not in_window:
+        return None
+    if len(in_window) == 1:
+        return float(atlas_arr[in_window[0]])
+    dists = sorted([abs(atlas_arr[i] - reference) for i in in_window])
+    if dists[1] - dists[0] < min_separation:
+        return None  # Неоднозначное совпадение
+    best_i = min(in_window, key=lambda i: abs(atlas_arr[i] - reference))
+    return float(atlas_arr[best_i])
+
+
+def fit_dispersion_poly(
+    pixel_coords,
+    lambda_coords,
+    poly_deg,
+    weights=None,
+    niter=5,
+    sigclip=2.5,
+    max_residual=0.25,
+    return_mask=False,
+):
+    """
+    Робастная подгонка полинома с итеративной фильтрацией выбросов (sigma-clipping)
+    и поддержкой весов (для жесткой фиксации опорных/ручных точек).
+
     Parameters:
     -----------
     pixel_coords : array-like
         Координаты пиков (пиксели)
     lambda_coords : array-like
-        Длины волн
+        Длины волн (Å)
     poly_deg : int
         Степень полинома
-    
+    weights : array-like, optional
+        Веса точек. Точки с высоким весом (>= 5.0) считаются жесткими узлами и не отсекаются.
+    niter : int, optional
+        Количество итераций sigma-clipping (по умолчанию 5)
+    sigclip : float, optional
+        Порог отсечения в единицах sigma (по умолчанию 2.5)
+    max_residual : float, optional
+        Максимально допустимая абсолютная невязка (Å). Точки с |Δλ| > max_residual
+        (кроме ручных с высоким весом) отсекаются независимо от sigma.
+    return_mask : bool, optional
+        Если True, возвращает кортеж (poly_model, mask_kept).
+
     Returns:
     --------
-    np.poly1d
-        Подогнанная модель полинома
+    np.poly1d or tuple(np.poly1d, np.ndarray)
+        Подогнанная модель полинома (и маска сохраненных точек, если return_mask=True).
     """
-    pixel_coords = np.array(pixel_coords)
-    lambda_coords = np.array(lambda_coords)
+    pixel_coords = np.asarray(pixel_coords, dtype=float)
+    lambda_coords = np.asarray(lambda_coords, dtype=float)
     if len(pixel_coords) <= poly_deg:
-        raise ValueError(f"Для подгонки полинома степени {poly_deg} нужно как минимум {poly_deg + 1} точек. Предоставлено: {len(pixel_coords)}")
-    
-    # np.polyfit(x, y, deg) ожидает именно такой порядок
-    coeffs = np.polyfit(pixel_coords, lambda_coords, poly_deg)
-    # Создаем объект полинома для удобного вычисления значений
-    model = np.poly1d(coeffs)
-    # Вычисляем выбросы по критерию 3-sigma
-    residuals = lambda_coords - model(pixel_coords)
-    # Непосредственная фильтрация выбросов
-    mask = np.abs(residuals) <= 3.0 * np.std(residuals)
+        raise ValueError(
+            f"Для подгонки полинома степени {poly_deg} нужно как минимум "
+            f"{poly_deg + 1} точек. Предоставлено: {len(pixel_coords)}"
+        )
+
+    w = (
+        np.asarray(weights, dtype=float)
+        if weights is not None
+        else np.ones(len(pixel_coords), dtype=float)
+    )
+    is_manual = (w >= 5.0) if weights is not None else np.zeros(len(pixel_coords), dtype=bool)
+
+    mask = np.ones(len(pixel_coords), dtype=bool)
+
+    for _ in range(niter):
+        n_active = np.sum(mask)
+        if n_active <= poly_deg:
+            break
+        w_fit = w[mask]
+        coeffs = np.polyfit(pixel_coords[mask], lambda_coords[mask], poly_deg, w=w_fit)
+        model = np.poly1d(coeffs)
+        residuals = lambda_coords - model(pixel_coords)
+
+        res_active = residuals[mask]
+        std_res = float(np.std(res_active))
+        clip_thresh = max(sigclip * std_res, 0.02)
+        if max_residual is not None:
+            clip_thresh = min(clip_thresh, max_residual)
+
+        new_mask = np.abs(residuals) <= clip_thresh
+        new_mask |= is_manual  # Ручные узлы с высоким весом никогда не отсекаются
+
+        if np.array_equal(new_mask, mask):
+            break
+        mask = new_mask
 
     if np.sum(mask) > poly_deg:
-        coeffs = np.polyfit(pixel_coords[mask], lambda_coords[mask], poly_deg)
+        coeffs = np.polyfit(pixel_coords[mask], lambda_coords[mask], poly_deg, w=w[mask])
         poly_model = np.poly1d(coeffs)
     else:
-        poly_model = model
+        coeffs = np.polyfit(pixel_coords, lambda_coords, poly_deg, w=w)
+        poly_model = np.poly1d(coeffs)
+        mask = np.ones(len(pixel_coords), dtype=bool)
+
+    if return_mask:
+        return poly_model, mask
     return poly_model
 
 def finalize(final_model, calib_points_dict, 

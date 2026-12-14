@@ -11,8 +11,8 @@ from pathlib import Path
 
 def list_cosmo_cleaner(dir_name, list_name, out_list_name, mask_list_name, plot=False, rdn=5.0, gf=2.0, **kwargs):
 
-    f_out=open(dir_name.joinpath(out_list_name), 'a')
-    m_out=open(dir_name.joinpath(mask_list_name), 'a')
+    f_out = open(dir_name.joinpath(out_list_name), 'w')
+    m_out = open(dir_name.joinpath(mask_list_name), 'w')
 
     with open(dir_name.joinpath(list_name), 'r') as f:
         for line in f:
