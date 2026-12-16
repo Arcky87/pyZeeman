@@ -277,7 +277,8 @@ def compute_bz(x, y, w, mode='origin'):
     else:
         a, b, sa, sb, chi2, chr_ = regress_intercept(x, y, w)
 
-    sigma_ext = sb * np.sqrt(chr_) if chr_ > 1.0 else sb
+ #   sigma_ext = sb * np.sqrt(chr_) if chr_ > 1.0 else sb
+    sigma_ext = sb * np.sqrt(max(chr_, 0.0))
     return {
         'a': float(a),
         'b': float(b),
@@ -352,8 +353,8 @@ def plot_bz_diagnostics(ff_s, VI_s, NI_s, wl_s, I_s, resV, resN, w, output_pdf, 
     ax1.set_ylabel(r'$V/I$', fontsize=11)
     ax1.plot(ff_s, VI_s, 'b.', ms=1.5, alpha=0.5, label='Данные V/I')
     step_pts = max(len(ff_s) // 40, 1)
-    ax1.errorbar(ff_s[::step_pts], VI_s[::step_pts], yerr=sig_y[::step_pts],
-                 ecolor='gray', elinewidth=0.5, fmt='none', alpha=0.4)
+  #  ax1.errorbar(ff_s[::step_pts], VI_s[::step_pts], yerr=sig_y[::step_pts],
+  #               ecolor='gray', elinewidth=0.5, fmt='none', alpha=0.4)
     ax1.plot(xx, resV['a'] + resV['b'] * xx, 'r-', lw=1.5, label=f"Фит (B_z = {resV['b']:+.1f} G,, a = {resV['a']:+.2e})")
     ax1.axhline(0, color='k', linestyle=':', alpha=0.5)
     ax1.legend(loc='best')
@@ -415,7 +416,6 @@ def plot_bz_diagnostics(ff_s, VI_s, NI_s, wl_s, I_s, resV, resN, w, output_pdf, 
     plt.savefig(output_pdf, dpi=150, bbox_inches='tight')
     plt.close(fig)
     logger.info(f"  ✓ График диагностики сохранен: {output_pdf.name}")
-
 
 
 def plot_normalization_and_response(
@@ -609,7 +609,8 @@ def measure_magnetic_field_pair(
     C = (cont1 + cont2) / 2.0
     I_norm = (nP1 + nP2) / 2.0
     V_over_I = (nP1 - nP2) / (nP1 + nP2)
-    N_over_I = N_bag / (I_total)
+#    N_over_I = N_bag / (I_total)
+    N_over_I = N_bag 
 
     # 6. Производная dI/dlambda (Savitzky-Golay)
     # dwl = float(np.median(np.diff(common_wl)))
@@ -642,7 +643,8 @@ def measure_magnetic_field_pair(
     wl_s, I_s, ff_s, VI_s, NI_s, Itot_s = wl_s[mask_clip], I_s[mask_clip], ff_s[mask_clip], VI_s[mask_clip], NI_s[mask_clip], Itot_s[mask_clip]
 
     # Веса для регрессии пропорциональны потоку I
-    weights = np.maximum(Itot_s, 1.0)
+ #   weights = np.maximum(Itot_s, 1.0)
+    weights = np.ones_like(Itot_s) # убрал для тестов
 
     # 9. Линейная регрессия для Bz и Null-профиля
    # resV = compute_bz(ff_s, VI_s, weights, mode='origin')
@@ -651,6 +653,7 @@ def measure_magnetic_field_pair(
     resVi = resV
   #  resN = compute_bz(ff_s, NI_s, weights, mode='origin')
     resN = compute_bz(ff_s, NI_s, weights, mode='with_intercept')
+  #  resN = compute_bz(ff_s, NI_s, 4.0 * weights, mode='with_intercept')
 
     nsig = abs(resN['b']) / max(resN['sigma_ext'], 1e-9)
 
@@ -669,6 +672,12 @@ def measure_magnetic_field_pair(
         logger.warning("  ⚠️ ВНИМАНИЕ: Сигнал в NULL превышает 3σ! Вероятны систематические ошибки.")
     else:
         logger.info("  ✓ NULL совместим с нулём (систематика отсутствует).")
+
+    resid_N = NI_s - (resN['a'] + resN['b'] * ff_s)
+    # нормированная автокорреляция на лаге 1, 2, 5, 10
+    for lag in [1, 2, 5, 10, 20]:
+        c = np.corrcoef(resid_N[:-lag], resid_N[lag:])[0, 1]
+        logger.info(f"  autocorr(N, lag={lag}): {c:+.3f}")
 
     # 10. Сохранение FITS файлов спектров
     stem_base = f"{object_name.replace(' ', '_')}_{frame1_files[0].stem.split('_')[0]}"
