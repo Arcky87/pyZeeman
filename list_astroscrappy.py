@@ -11,23 +11,31 @@ from pathlib import Path
 
 def list_cosmo_cleaner(dir_name, list_name, out_list_name, mask_list_name, plot=False, rdn=5.0, gf=2.0, **kwargs):
 
-    f_out = open(dir_name.joinpath(out_list_name), 'w')
-    m_out = open(dir_name.joinpath(mask_list_name), 'w')
+    dir_name = Path(dir_name)
+    mask_dir = dir_name / 'cosmic_masks'
+    mask_dir.mkdir(parents=True, exist_ok=True)
+    f_out = open(dir_name / out_list_name, 'w')
+    m_out = open(dir_name / mask_list_name, 'w')
+ #   f_out = open(dir_name.joinpath(out_list_name), 'w')
+ #   m_out = open(dir_name.joinpath(mask_list_name), 'w')
 
-    with open(dir_name.joinpath(list_name), 'r') as f:
+    with open(dir_name / list_name, 'r') as f:
         for line in f:
             name = line.strip()
-            out_name = os.path.splitext(name)[0] + '_CRR.fits'
-            mask_name = os.path.splitext(name)[0] + '_cosmics.png'
-            mask_dir = Path('./cosmic_masks') 
-            mask_dir.mkdir(parents=True, exist_ok=True)
+            p = Path(name)
+            out_name  = p.with_name(p.stem + '_CRR.fits')
+           # out_name = os.path.splitext(name)[0] + '_CRR.fits'
+          #  mask_name = os.path.splitext(name)[0] + '_cosmics.png'
+            mask_name = mask_dir / (p.stem + '_cosmics.png')
+         #   mask_dir = Path('./cosmic_masks') 
+         #   mask_dir.mkdir(parents=True, exist_ok=True)
             with pyfits.open(name) as hdul:
                 print(f'Scrapping {name}')
                 data = hdul[0].data.squeeze()
                 header = hdul[0].header
                 mask, cleaned_data = detect_cosmics(data, readnoise=rdn, gain=gf,**kwargs)
                 pyfits.writeto(out_name, cleaned_data, header, overwrite=True)
-                plt.imsave(mask_dir / mask_name, mask, cmap='copper')
+                plt.imsave(mask_name, mask, cmap='copper')
             print(out_name, file=f_out)
             print(mask_name, file=m_out)
             print(f"Processed and saved: {out_name}")

@@ -15,6 +15,7 @@ from astropy.io import fits
 from scipy.signal import savgol_filter
 from scipy.stats import norm
 from scipy.interpolate import make_smoothing_spline
+from scipy import interpolate
 
 import matplotlib.pyplot as plt
 
@@ -324,7 +325,7 @@ def save_stokes_fits(output_path, wl, flux, header_template, ext_name="FLUX"):
     logger.info(f"  ✓ Сохранен FITS: {output_path.name}")
 
 
-def plot_bz_diagnostics(ff_s, VI_s, NI_s, wl_s, I_s, resV, resVi, resN, w, output_pdf, object_name=""):
+def plot_bz_diagnostics(ff_s, VI_s, NI_s, wl_s, I_s, resV, resN, w, output_pdf, object_name=""):
     """
     Отрисовывает полный диагностический график по результатам регрессии.
     Сетка 4 строки x 2 колонки:
@@ -353,7 +354,7 @@ def plot_bz_diagnostics(ff_s, VI_s, NI_s, wl_s, I_s, resV, resVi, resN, w, outpu
     step_pts = max(len(ff_s) // 40, 1)
     ax1.errorbar(ff_s[::step_pts], VI_s[::step_pts], yerr=sig_y[::step_pts],
                  ecolor='gray', elinewidth=0.5, fmt='none', alpha=0.4)
-    ax1.plot(xx, resV['b'] * xx, 'r-', lw=1.5, label=f"Фит (B_z = {resV['b']:+.1f} G)")
+    ax1.plot(xx, resV['a'] + resV['b'] * xx, 'r-', lw=1.5, label=f"Фит (B_z = {resV['b']:+.1f} G,, a = {resV['a']:+.2e})")
     ax1.axhline(0, color='k', linestyle=':', alpha=0.5)
     ax1.legend(loc='best')
     ax1.grid(True, alpha=0.3)
@@ -371,8 +372,8 @@ def plot_bz_diagnostics(ff_s, VI_s, NI_s, wl_s, I_s, resV, resVi, resN, w, outpu
     ax2.set_xlabel(r'$-4.67\cdot10^{-13}\,g_{\rm eff}\,\lambda^2\,(1/I)\,dI/d\lambda$', fontsize=11)
     ax2.set_ylabel(r'$N/I$', fontsize=11)
     ax2.plot(ff_s, NI_s, 'g.', ms=1.5, alpha=0.5, label='Данные N/I')
-    ax2.plot(xx, resN['b'] * xx, 'r-', lw=1.5, label=f"Фит NULL (B_z^null = {resN['b']:+.1f} G)")
-    ax2.axhline(0, color='k', linestyle=':', alpha=0.5)
+    ax2.plot(xx, resN['a'] + resN['b'] * xx, 'r-', lw=1.5, label=f"Фит NULL (B_z^null = {resN['b']:+.1f} G, , a = {resN['a']:+.2e})")
+ #   ax2.axhline(0, color='k', linestyle=':', alpha=0.5)
     ax2.legend(loc='best')
     ax2.grid(True, alpha=0.3)
 
@@ -399,7 +400,14 @@ def plot_bz_diagnostics(ff_s, VI_s, NI_s, wl_s, I_s, resV, resVi, resN, w, outpu
     ax5.set_xlabel(r'$\lambda$ (Å)', fontsize=11)
     ax5.set_ylabel(r'$N/I$', fontsize=11)
     ax5.plot(wl_s, NI_s, 'g-', lw=0.7, label='N / I')
-    ax5.axhline(0, color='r', linestyle='--', lw=0.8)
+    med_N = float(np.median(NI_s))
+    sigma_N_local = float(1.4826 * np.median(np.abs(NI_s - med_N)))
+    ax5.fill_between(wl_s,
+                     med_N - 3.0 * sigma_N_local,
+                     med_N + 3.0 * sigma_N_local,
+                     color='green', alpha=0.15,
+                     label=f'±3σ шум (σ={sigma_N_local:.2e})')
+   # ax5.axhline(0, color='r', linestyle='--', lw=0.8)
     ax5.legend(loc='upper right')
     ax5.grid(True, alpha=0.3)
 
@@ -602,18 +610,22 @@ def measure_magnetic_field_pair(
     N_over_I = N_bag / np.maximum(I_total, 1e-6)
 
     # 6. Производная dI/dlambda (Savitzky-Golay)
-    dwl = float(np.median(np.diff(common_wl)))
-    win = min(savgol_win, (len(I_norm) // 5) | 1)
-    if win >= savgol_order + 2:
-        dI = savgol_filter(I_norm, win, savgol_order, deriv=1, delta=dwl)
-    else:
-        dI = np.gradient(I_norm, common_wl)
+    # dwl = float(np.median(np.diff(common_wl)))
+    # win = min(savgol_win, (len(I_norm) // 5) | 1)
+    # if win >= savgol_order + 2:
+    #     dI = savgol_filter(I_norm, win, savgol_order, deriv=1, delta=dwl)
+    # else:
+    #     dI = np.gradient(I_norm, common_wl)
+
+    tck = interpolate.splrep(common_wl, I_norm, s=0)
+    dI = interpolate.splev(common_wl, tck, der=1)
 
     # 7. Вычисление field factor x
     fieldfactor = CONST_ZEEMAN * g_eff * (common_wl**2) * (dI / np.maximum(I_norm, 1e-4))
 
     # 8. Выбор рабочего диапазона длин волн
-    sel = (common_wl >= wlb) & (common_wl <= wlr) & (I_norm > 0.05) & np.isfinite(V_over_I)
+    
+    sel = (common_wl >= wlb) & (common_wl <= wlr)  & np.isfinite(V_over_I) # & (I_norm > 0.05)
     wl_s = common_wl[sel]
     I_s = I_norm[sel]
     ff_s = fieldfactor[sel]
@@ -621,13 +633,22 @@ def measure_magnetic_field_pair(
     NI_s = N_over_I[sel]
     Itot_s = I_total[sel]
 
+    
+    sigma_N = 1.4826 * np.median(np.abs(NI_s - np.median(NI_s)))  # робастная оценка
+    mask_clip = np.abs(NI_s - np.median(NI_s)) < 3.0 * sigma_N
+
+    wl_s, I_s, ff_s, VI_s, NI_s, Itot_s = wl_s[mask_clip], I_s[mask_clip], ff_s[mask_clip], VI_s[mask_clip], NI_s[mask_clip], Itot_s[mask_clip]
+
     # Веса для регрессии пропорциональны потоку I
     weights = np.maximum(Itot_s, 1.0)
 
     # 9. Линейная регрессия для Bz и Null-профиля
-    resV = compute_bz(ff_s, VI_s, weights, mode='origin')
-    resVi = compute_bz(ff_s, VI_s, weights, mode='with_intercept')
-    resN = compute_bz(ff_s, NI_s, weights, mode='origin')
+   # resV = compute_bz(ff_s, VI_s, weights, mode='origin')
+    resV = compute_bz(ff_s, VI_s, weights, mode='with_intercept')
+  #  resVi = compute_bz(ff_s, VI_s, weights, mode='with_intercept')
+    resVi = resV
+  #  resN = compute_bz(ff_s, NI_s, weights, mode='origin')
+    resN = compute_bz(ff_s, NI_s, weights, mode='with_intercept')
 
     nsig = abs(resN['b']) / max(resN['sigma_ext'], 1e-9)
 
@@ -636,9 +657,10 @@ def measure_magnetic_field_pair(
     logger.info(f"  B_z           : {resV['b']:+.1f} ± {resV['sigma_ext']:.1f} G")
     logger.info(f"  σ_int (внутр.): ±{resV['sigma_int']:.1f} G")
     logger.info(f"  χ²_red        : {resV['chi2_red']:.3f} (dof={resV['dof']})")
-    logger.info(f"  [Контроль a]  : a={resVi['a']:.2e}, B_z={resVi['b']:+.1f} G")
+   # logger.info(f"  [Контроль a]  : a={resVi['a']:.2e}, B_z={resVi['b']:+.1f} G")
     logger.info("=== NULL ДИАГНОСТИКА ===")
     logger.info(f"  B_z^null      : {resN['b']:+.1f} ± {resN['sigma_ext']:.1f} G")
+    logger.info(f"  a_null        : {resN['a']:+.3e} ± {resN['sigma_a']:.3e}")
     logger.info(f"  χ²_red (null) : {resN['chi2_red']:.3f}")
     logger.info(f"  |B_z^null|/σ  : {nsig:.2f}")
     if nsig > 3.0:
@@ -663,7 +685,7 @@ def measure_magnetic_field_pair(
     # 11. Построение и сохранение графиков
     if save_plots:
         pdf_diag = output_dir / f"{stem_base}_Bz_diagnostic.pdf"
-        plot_bz_diagnostics(ff_s, VI_s, NI_s, wl_s, I_s, resV, resVi, resN, weights, pdf_diag, object_name)
+        plot_bz_diagnostics(ff_s, VI_s, NI_s, wl_s, I_s, resV, resN, weights, pdf_diag, object_name)
 
         pdf_norm = output_dir / f"{stem_base}_normalization_response.pdf"
         plot_normalization_and_response(common_wl, P1, P2, cont1, cont2, nP1, nP2, resp_curv, g_spl, pdf_norm, object_name)

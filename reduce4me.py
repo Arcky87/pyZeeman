@@ -21,6 +21,7 @@ import argparse
 from pathlib import Path
 from datetime import datetime
 from astropy.io import fits
+from typing import Optional
 
 # Импорт модулей препроцессинга
 from lister import lister
@@ -1013,7 +1014,7 @@ PIPELINE_STEPS = [
 
 # Каноническая последовательность полного пайплайна (без составного 'preprocessing')
 DEFAULT_EXECUTION_SEQUENCE = [
-    'lister', 'trimmer', 'cosmics', 'super-bias', 'subtract-bias',
+    'lister', 'trimmer', 'super-bias', 'subtract-bias', 'cosmics', 
     'scatter-light', 'super-flat', 'tracing', 'match-thar',
     'calibration', 'extraction', 'barycorr', 'field'
 ]
