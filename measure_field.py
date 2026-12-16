@@ -403,10 +403,10 @@ def plot_bz_diagnostics(ff_s, VI_s, NI_s, wl_s, I_s, resV, resN, w, output_pdf, 
     med_N = float(np.median(NI_s))
     sigma_N_local = float(1.4826 * np.median(np.abs(NI_s - med_N)))
     ax5.fill_between(wl_s,
-                     med_N - 3.0 * sigma_N_local,
-                     med_N + 3.0 * sigma_N_local,
+                     med_N - sigma_N_local,
+                     med_N + sigma_N_local,
                      color='green', alpha=0.15,
-                     label=f'±3σ шум (σ={sigma_N_local:.2e})')
+                     label=f'±σ шум (σ={sigma_N_local:.2e})')
    # ax5.axhline(0, color='r', linestyle='--', lw=0.8)
     ax5.legend(loc='upper right')
     ax5.grid(True, alpha=0.3)
@@ -575,7 +575,9 @@ def measure_magnetic_field_pair(
     P2 = (i12_cal + i21) / 2.0
     I_total = (P1 + P2) / 2.0
     V = P1 - P2
-    N_bag = (i11 + i12_cal - i21 - i22_cal) / 2.0
+   # N_bag = (i11 + i12_cal - i21 - i22_cal) / 2.0  # формальный инструментальный сдвиг по двум кадрам
+    N_bag = 0.5 * ((i11 - i12_cal) / (i11 + i12_cal)
+                - (i22_cal - i21) / (i22_cal + i21)) # Нуль-спектра из Bagnulo 2012
 
     # Оценка шума, смещения нуля и чувствительности по Null-профилю
     ratio_NI = N_bag / np.maximum(I_total, 1e-6)
@@ -607,7 +609,7 @@ def measure_magnetic_field_pair(
     C = (cont1 + cont2) / 2.0
     I_norm = (nP1 + nP2) / 2.0
     V_over_I = (nP1 - nP2) / (nP1 + nP2)
-    N_over_I = N_bag / np.maximum(I_total, 1e-6)
+    N_over_I = N_bag / (I_total)
 
     # 6. Производная dI/dlambda (Savitzky-Golay)
     # dwl = float(np.median(np.diff(common_wl)))
@@ -621,7 +623,7 @@ def measure_magnetic_field_pair(
     dI = interpolate.splev(common_wl, tck, der=1)
 
     # 7. Вычисление field factor x
-    fieldfactor = CONST_ZEEMAN * g_eff * (common_wl**2) * (dI / np.maximum(I_norm, 1e-4))
+    fieldfactor = CONST_ZEEMAN * g_eff * (common_wl**2) * (dI / I_norm)
 
     # 8. Выбор рабочего диапазона длин волн
     
