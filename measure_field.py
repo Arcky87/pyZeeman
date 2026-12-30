@@ -18,6 +18,7 @@ from scipy.interpolate import make_smoothing_spline
 from scipy import interpolate
 
 import matplotlib.pyplot as plt
+from matplotlib.widgets import SpanSelector
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -127,97 +128,206 @@ def adjust_intensity(i1, i2, poly_order=2):
     return i1, i2_adj
 
 
-def normalize_iraf(w, r, order=5, niter=5, low_rej=2.0, high_rej=3.0):
+def normalize_iraf(w, r, order=5, niter=5, low_rej=2.0, high_rej=3.0, mask=None):
     """
     Итеративная подгонка континуума с sigma-clipping (асимметричная отбраковка).
     """
     x = 2.0 * (w - w[0]) / (w[-1] - w[0]) - 1.0
-    coef = np.polyfit(x, r, order)
+    if mask is None:
+        mask = np.ones_like(w, dtype=bool)
+
+    xm, rm = x[mask], r[mask]
+    coef = np.polyfit(xm, rm, order)
 
     for _ in range(niter):
-        cont = np.polyval(coef, x)
-        resid = r - cont
+        contm = np.polyval(coef, xm)
+        resid = rm - contm
         std = np.std(resid)
         if std <= 0:
             break
         idx = (resid > -low_rej * std) & (resid < high_rej * std)
         if np.sum(idx) <= order + 1:
             break
-        coef = np.polyfit(x[idx], r[idx], order)
+        coef = np.polyfit(xm[idx], rm[idx], order)
 
     cont = np.polyval(coef, x)
     cont = np.maximum(cont, 1e-6)
     return r / cont, cont, coef
 
 
-def interactive_normalize(w, r, order=5, niter=5, low_rej=2.0, high_rej=3.0, title="Нормировка"):
+def interactive_normalize(w, r, order=5, niter=5, low_rej=2.0, high_rej=3.0,
+                          title="Нормировка", excluded_regions=None):
     """
     Интерактивная подгонка континуума для пользователя.
     Показывает исходный спектр и континуум, дает возможность изменить параметры или подтвердить.
+    Управление:
+      - Выделение мышью на верхнем графике — добавить диапазон в исключения
+      - Enter — принять результат
+      - 'c'   — очистить все исключения
+      - 'o'   — изменить порядок полинома
+      - 'l'   — изменить low_rej
+      - 'h'   — изменить high_rej
+    Возвращает: (norm_r, cont, coef, excluded_regions)
     """
     cur_order = order
     cur_low = low_rej
     cur_high = high_rej
+    excluded_regions = list(excluded_regions) if excluded_regions else []
+    state = {'done': False, 'dirty': True, 'pending': []}
 
-    while True:
+    def on_select(xmin, xmax):
+        if abs(xmax - xmin) < 1.0:      # игнорируем случайные клики
+            return
+        state['pending'].append((min(xmin, xmax), max(xmin, xmax)))
+
+    def on_key(event):
+        k = event.key
+        if k == 'enter':
+            state['done'] = True
+        elif k == 'c':
+            excluded_regions.clear()
+            state['dirty'] = True
+        elif k in ('o', 'l', 'h'):
+            prompts = {'o': "Порядок полинома: ",
+                       'l': "low_rej: ", 'h': "high_rej: "}
+            try:
+                val = input(prompts[k]).strip()
+                if val:
+                    if k == 'o':   cur_order = int(val)
+                    elif k == 'l': cur_low  = float(val)
+                    else:          cur_high = float(val)
+                    state['dirty'] = True
+            except ValueError:
+                print("Некорректное значение, игнорирую.")
+
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(12, 7), sharex=True)
+    fig.canvas.mpl_connect('key_press_event', on_key)
+
+    span = None
+    norm_r = cont = coef = None
+
+    while not state['done']:
+        if not plt.fignum_exists(fig.number):
+            break
+
+        if state['pending']:
+            excluded_regions.extend(state['pending'])
+            state['pending'].clear()
+            state['dirty'] = True
+
+        if state['dirty']:
+            mask = np.isfinite(w) & np.isfinite(r)
+            for xmin, xmax in excluded_regions:
+                mask &= ~((w >= xmin) & (w <= xmax))
+
+            if np.sum(mask) < cur_order + 2:
+                print(f"Слишком мало точек ({np.sum(mask)}) для порядка {cur_order}.")
+                state['dirty'] = False
+            else:
+                norm_r, cont, coef = normalize_iraf(
+                    w, r, order=cur_order, niter=niter,
+                    low_rej=cur_low, high_rej=cur_high, mask=mask
+                )
+
+                ax1.clear(); ax2.clear()
+                ax1.set_title(
+                    f"{title} (order={cur_order}, low={cur_low}, high={cur_high}, "
+                    f"искл.: {len(excluded_regions)}) | "
+                    "Enter-принять, c-очистить, o/l/h-параметры",
+                    fontsize=10
+                )
+                ax1.plot(w, r, 'k-', lw=0.8, label='Спектр')
+                ax1.plot(w, cont, 'r-', lw=1.5, label='Континуум')
+                for xmin, xmax in excluded_regions:
+                    ax1.axvspan(xmin, xmax, color='gray', alpha=0.4, zorder=0)
+
+                ax1.legend(loc='best'); ax1.set_ylabel('Поток'); ax1.grid(True, alpha=0.3)
+                ax2.plot(w, norm_r, 'b-', lw=0.8)
+                ax2.axhline(1.0, color='r', linestyle='--', lw=1.0)
+                for xmin, xmax in excluded_regions:
+                    ax2.axvspan(xmin, xmax, color='gray', alpha=0.4, zorder=0)
+
+                ax2.set_xlabel('Длина волны (Å)')
+                ax2.set_ylabel('Нормированный поток')
+                ax2.grid(True, alpha=0.3)
+
+                fig.tight_layout()
+                fig.canvas.draw()
+
+                if span is not None:
+                    span.disconnect_events()
+                span = SpanSelector(ax1, on_select, "horizontal", useblit=False,
+                                    props=dict(alpha=0.3, facecolor="red"))
+
+                state['dirty'] = False
+        plt.pause(0.05)
+    plt.close(fig) 
+
+    if norm_r is None:
         norm_r, cont, coef = normalize_iraf(
-            w, r, order=cur_order, niter=niter,
-            low_rej=cur_low, high_rej=cur_high
+            w, r, order=order, niter=niter, low_rej=low_rej, high_rej=high_rej
         )
+    return norm_r, cont, coef, excluded_regions
 
-        fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(12, 7), sharex=True)
-        ax1.set_title(f"{title} (order={cur_order}, low_rej={cur_low}, high_rej={cur_high})")
-        ax1.plot(w, r, 'k-', lw=0.8, label='Спектр')
-        ax1.plot(w, cont, 'r-', lw=1.5, label='Континуум')
-        ax1.legend(loc='best')
-        ax1.set_ylabel('Поток')
-        ax1.grid(True, alpha=0.3)
 
-        ax2.plot(w, norm_r, 'b-', lw=0.8)
-        ax2.axhline(1.0, color='r', linestyle='--', lw=1.0)
-        ax2.set_xlabel('Длина волны (Å)')
-        ax2.set_ylabel('Нормированный поток')
-        ax2.grid(True, alpha=0.3)
+        # norm_r, cont, coef = normalize_iraf(
+        #     w, r, order=cur_order, niter=niter,
+        #     low_rej=cur_low, high_rej=cur_high
+        # )
 
-        print("\n" + "=" * 60)
-        print(f"Интерактивная проверка континуума: {title}")
-        print(f"Текущие параметры: order={cur_order}, low_rej={cur_low}, high_rej={cur_high}")
-        print("Команды:")
-        print("  Enter / 'ok' - принять результат")
-        print("  'o <int>'    - изменить степень полинома (например: o 6)")
-        print("  'l <float>'  - изменить порог отсечки снизу (например: l 1.5)")
-        print("  'h <float>'  - изменить порог отсечки сверху (например: h 2.5)")
-        print("=" * 60)
+        # fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(12, 7), sharex=True)
+        # ax1.set_title(f"{title} (order={cur_order}, low_rej={cur_low}, high_rej={cur_high})")
+        # ax1.plot(w, r, 'k-', lw=0.8, label='Спектр')
+        # ax1.plot(w, cont, 'r-', lw=1.5, label='Континуум')
+        # ax1.legend(loc='best')
+        # ax1.set_ylabel('Поток')
+        # ax1.grid(True, alpha=0.3)
 
-        plt.tight_layout()
-        plt.show(block=False)
-        plt.pause(0.1)
+        # ax2.plot(w, norm_r, 'b-', lw=0.8)
+        # ax2.axhline(1.0, color='r', linestyle='--', lw=1.0)
+        # ax2.set_xlabel('Длина волны (Å)')
+        # ax2.set_ylabel('Нормированный поток')
+        # ax2.grid(True, alpha=0.3)
 
-        user_input = input("Ваш выбор [Enter для продолжения]: ").strip()
-        plt.close(fig)
+        # print("\n" + "=" * 60)
+        # print(f"Интерактивная проверка континуума: {title}")
+        # print(f"Текущие параметры: order={cur_order}, low_rej={cur_low}, high_rej={cur_high}")
+        # print("Команды:")
+        # print("  Enter / 'ok' - принять результат")
+        # print("  'o <int>'    - изменить степень полинома (например: o 6)")
+        # print("  'l <float>'  - изменить порог отсечки снизу (например: l 1.5)")
+        # print("  'h <float>'  - изменить порог отсечки сверху (например: h 2.5)")
+        # print("=" * 60)
 
-        if user_input == "" or user_input.lower() == "ok":
-            return norm_r, cont, coef
+        # plt.tight_layout()
+        # plt.show(block=False)
+        # plt.pause(0.1)
 
-        parts = user_input.split()
-        cmd = parts[0].lower()
-        if cmd == 'o' and len(parts) > 1:
-            try:
-                cur_order = int(parts[1])
-            except ValueError:
-                print("Некорректное значение степени")
-        elif cmd == 'l' and len(parts) > 1:
-            try:
-                cur_low = float(parts[1])
-            except ValueError:
-                print("Некорректное значение low_rej")
-        elif cmd == 'h' and len(parts) > 1:
-            try:
-                cur_high = float(parts[1])
-            except ValueError:
-                print("Некорректное значение high_rej")
-        else:
-            print("Неизвестная команда, повторите ввод")
+        # user_input = input("Ваш выбор [Enter для продолжения]: ").strip()
+        # plt.close(fig)
+
+        # if user_input == "" or user_input.lower() == "ok":
+        #     return norm_r, cont, coef
+
+        # parts = user_input.split()
+        # cmd = parts[0].lower()
+        # if cmd == 'o' and len(parts) > 1:
+        #     try:
+        #         cur_order = int(parts[1])
+        #     except ValueError:
+        #         print("Некорректное значение степени")
+        # elif cmd == 'l' and len(parts) > 1:
+        #     try:
+        #         cur_low = float(parts[1])
+        #     except ValueError:
+        #         print("Некорректное значение low_rej")
+        # elif cmd == 'h' and len(parts) > 1:
+        #     try:
+        #         cur_high = float(parts[1])
+        #     except ValueError:
+        #         print("Некорректное значение high_rej")
+        # else:
+        #     print("Неизвестная команда, повторите ввод")
 def regress_origin(x, y, w):
     """
     Взвешенная линейная регрессия через начало координат: y = b * x.
@@ -588,13 +698,14 @@ def measure_magnetic_field_pair(
 
     # 5. Нормировка континуума
     if interactive:
-        nP1, cont1, _ = interactive_normalize(
+        nP1, cont1, _, excl_regions = interactive_normalize(
             common_wl, P1, order=norm_order, niter=norm_iter,
             low_rej=norm_low, high_rej=norm_high, title=f"{object_name} - Канал P1"
         )
-        nP2, cont2, _ = interactive_normalize(
+        nP2, cont2, _, _ = interactive_normalize(
             common_wl, P2, order=norm_order, niter=norm_iter,
-            low_rej=norm_low, high_rej=norm_high, title=f"{object_name} - Канал P2"
+            low_rej=norm_low, high_rej=norm_high, title=f"{object_name} - Канал P2",
+            excluded_regions=excl_regions
         )
     else:
         nP1, cont1, _ = normalize_iraf(
@@ -635,6 +746,8 @@ def measure_magnetic_field_pair(
     VI_s = V_over_I[sel]
     NI_s = N_over_I[sel]
     Itot_s = I_total[sel]
+
+#если смещение PVPV​ вызвано кросс-током от линейной поляризации (или истинной круговой поляризацией континуума), то N-профиль всё равно будет колебаться около нуля. Если же смещение вызвано непостоянным отношением пропусканий h=h⊥/h∥h=h⊥/h∥, то это смещение проявится и в N-профиле
 
     
     sigma_N = 1.4826 * np.median(np.abs(NI_s - np.median(NI_s)))  # робастная оценка
